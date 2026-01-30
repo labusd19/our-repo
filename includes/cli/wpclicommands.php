@@ -166,7 +166,7 @@ class WpCliCommands {
                 'Type' => $backup['type'],
                 'Status' => $backup['status'],
                 'Size' => $backup['size'] ? $this->format_bytes($backup['size']) : '-',
-                'Created' => $backup['created_at'],
+                'Created' => $this->format_backup_date($backup['created_at']),
                 'Location' => $backup['cloud_provider'] ? $backup['cloud_provider'] : 'local'
             ];
         }, $backups);
@@ -208,8 +208,8 @@ class WpCliCommands {
         \WP_CLI::line('Type: ' . $backup['type']);
         \WP_CLI::line('Status: ' . $backup['status']);
         \WP_CLI::line('Size: ' . ($backup['size'] ? $this->format_bytes($backup['size']) : 'N/A'));
-        \WP_CLI::line('Created: ' . $backup['created_at']);
-        \WP_CLI::line('Completed: ' . ($backup['completed_at'] ?: 'N/A'));
+        \WP_CLI::line('Created: ' . $this->format_backup_date($backup['created_at']));
+        \WP_CLI::line('Completed: ' . ($backup['completed_at'] ? $this->format_backup_date($backup['completed_at']) : 'N/A'));
         \WP_CLI::line('Location: ' . ($backup['cloud_provider'] ? $backup['cloud_provider'] : 'local'));
         
         if ($backup['error_message']) {
@@ -406,7 +406,7 @@ class WpCliCommands {
             $level_color = $this->get_log_level_color($log['level']);
             \WP_CLI::line(sprintf(
                 '[%s] %s%s%s %s',
-                $log['created_at'],
+                $this->format_backup_date($log['created_at']),
                 $level_color,
                 strtoupper($log['level']),
                 '%n',
@@ -487,6 +487,40 @@ class WpCliCommands {
         }
         
         \WP_CLI::warning('Backup is taking longer than expected. Check status manually.');
+    }
+    
+    /**
+     * Format backup date with proper timezone handling
+     */
+    private function format_backup_date($date_string) {
+        if (empty($date_string)) {
+            return '';
+        }
+        
+        // Convert the stored local time string to timestamp, treating it as WordPress local time
+        // Since the date was stored with current_time('mysql', false), it's already in local time
+        
+        // Parse as if it's in WordPress timezone
+        $timestamp = strtotime($date_string);
+        
+        if ($timestamp === false) {
+            return $date_string;
+        }
+        
+        // The issue is that strtotime interprets the date as server time, but we want WordPress time
+        // So we need to adjust for the difference between server timezone and WordPress timezone
+        $server_offset = date('Z'); // Server timezone offset in seconds
+        $wp_offset = get_option('gmt_offset') * 3600; // WordPress offset in seconds
+        $adjustment = $wp_offset - $server_offset;
+        
+        // Apply the adjustment
+        $adjusted_timestamp = $timestamp + $adjustment;
+        
+        // Format using WordPress date/time format
+        $date_format = get_option('date_format', 'F j, Y');
+        $time_format = get_option('time_format', 'g:i a');
+        
+        return date($date_format . ' ' . $time_format, $adjusted_timestamp);
     }
     
     private function format_bytes($bytes) {

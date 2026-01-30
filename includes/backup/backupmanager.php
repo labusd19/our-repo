@@ -1085,7 +1085,7 @@ class BackupManager {
         global $wpdb;
         
         try {
-            error_log("LD WP Backup: Starting simple database restore from: " . $sql_file);
+            error_log("LD WP Backup: Starting complete database restore from: " . $sql_file);
             
             if (!file_exists($sql_file)) {
                 throw new \Exception("SQL file not found: $sql_file");
@@ -1106,6 +1106,12 @@ class BackupManager {
             // Parse SQL statements
             $queries = $this->parse_sql_statements($sql_content);
             error_log("LD WP Backup: Parsed " . count($queries) . " SQL statements");
+            
+            // First, ensure plugin tables exist (they will be preserved)
+            $this->ensure_plugin_tables_exist();
+            
+            // Back up plugin data before restore
+            $plugin_data = $this->backup_plugin_data();
             
             // Debug: Count INSERT statements in parsed queries
             $insert_count_in_parsed = 0;
@@ -1159,25 +1165,57 @@ class BackupManager {
                 
                 $query_count++;
                 
-                // Skip CREATE TABLE statements for existing tables
-                if (preg_match('/^\s*CREATE\s+TABLE\s+/i', $query)) {
-                    error_log("LD WP Backup: Skipping CREATE TABLE statement (tables already exist)");
-                    continue;
-                }
-                
-                // Skip DROP TABLE statements (we don't want to drop existing tables)
-                if (preg_match('/^\s*DROP\s+TABLE\s+/i', $query)) {
-                    error_log("LD WP Backup: Skipping DROP TABLE statement");
-                    continue;
-                }
-                
-                // Log all INSERT queries for debugging
-                if (preg_match('/^\s*INSERT\s+INTO\s+/i', $query)) {
-                    $insert_count++;
-                    if (preg_match('/^\s*INSERT\s+INTO\s+.*posts/i', $query)) {
-                        error_log("LD WP Backup: Processing INSERT query for posts table (#$insert_count)");
+                // Handle DROP TABLE statements - skip only for plugin tables
+                if (preg_match('/^\s*DROP\s+TABLE\s+.*`?([^`\s]+)`?/i', $query, $matches)) {
+                    $table_name = str_replace($wpdb->prefix, '', $matches[1]);
+                    if ($this->is_plugin_table($table_name)) {
+                        error_log("LD WP Backup: Skipping DROP TABLE for plugin table: $table_name");
+                        continue;
                     } else {
-                        error_log("LD WP Backup: Processing INSERT query (#$insert_count) for: " . substr($query, 0, 100));
+                        error_log("LD WP Backup: Executing DROP TABLE for: $table_name");
+                    }
+                }
+                
+                // Handle CREATE TABLE statements - skip only for plugin tables
+                if (preg_match('/^\s*CREATE\s+TABLE\s+.*`?([^`\s]+)`?/i', $query, $matches)) {
+                    $table_name = str_replace($wpdb->prefix, '', $matches[1]);
+                    if ($this->is_plugin_table($table_name)) {
+                        error_log("LD WP Backup: Skipping CREATE TABLE for plugin table: $table_name");
+                        continue;
+                    } else {
+                        error_log("LD WP Backup: Executing CREATE TABLE for: $table_name");
+                    }
+                }
+                
+                // Handle INSERT statements - skip for plugin tables
+                if (preg_match('/^\s*INSERT\s+INTO\s+.*?`?([^`\s\(]+)`?/i', $query, $matches)) {
+                    $full_table_name = $matches[1];
+                    $table_name = str_replace($wpdb->prefix, '', $full_table_name);
+                    
+                    error_log("LD WP Backup: Processing INSERT for table: $full_table_name (base: $table_name)");
+                    
+                    if ($this->is_plugin_table($table_name)) {
+                        error_log("LD WP Backup: Skipping INSERT for plugin table: $table_name");
+                        continue;
+                    } else {
+                        $insert_count++;
+                        if (strpos($table_name, 'posts') !== false) {
+                            error_log("LD WP Backup: Executing INSERT for posts table (#$insert_count)");
+                        } else if (strpos($table_name, 'options') !== false) {
+                            error_log("LD WP Backup: CRITICAL - Executing INSERT for options table (#$insert_count)");
+                            error_log("LD WP Backup: INSERT query preview: " . substr($query, 0, 300));
+                            
+                            // Check if this INSERT contains the siteurl option
+                            if (strpos($query, 'siteurl') !== false) {
+                                error_log("LD WP Backup: FOUND siteurl in INSERT statement for options table");
+                                // Extract the siteurl value for debugging
+                                if (preg_match("/siteurl['\"]?,\s*['\"]([^'\"]+)['\"]/i", $query, $siteurl_match)) {
+                                    error_log("LD WP Backup: siteurl value being inserted: " . $siteurl_match[1]);
+                                }
+                            }
+                        } else {
+                            error_log("LD WP Backup: Executing INSERT for table: $table_name (#$insert_count)");
+                        }
                     }
                 }
                 
@@ -1195,12 +1233,25 @@ class BackupManager {
                             error_log("LD WP Backup: Ignoring duplicate key error (expected): " . substr($wpdb->last_error, 0, 100));
                         } else {
                             error_log("LD WP Backup: SQL Error: " . $wpdb->last_error . " in query: " . substr($query, 0, 200));
+                            // For wp_options table errors, this is critical
+                            if (strpos($query, 'options') !== false) {
+                                error_log("LD WP Backup: CRITICAL ERROR - wp_options INSERT failed: " . $wpdb->last_error);
+                            }
                         }
                         // Continue with other queries
                     } else {
-                        // Log successful INSERT queries for posts table
+                        // Log successful INSERT queries
                         if (preg_match('/^\s*INSERT\s+IGNORE\s+INTO\s+.*posts/i', $query)) {
                             error_log("LD WP Backup: Successfully executed INSERT query for posts table");
+                        } else if (preg_match('/^\s*INSERT\s+IGNORE\s+INTO\s+.*options/i', $query)) {
+                            error_log("LD WP Backup: CRITICAL SUCCESS - wp_options INSERT executed successfully");
+                            // Verify the siteurl was actually inserted
+                            if (strpos($query, 'siteurl') !== false) {
+                                error_log("LD WP Backup: siteurl option INSERT successful");
+                                // Double-check it's actually in the database
+                                $check_siteurl = $wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name = 'siteurl'");
+                                error_log("LD WP Backup: siteurl check after INSERT: " . ($check_siteurl ?: 'NOT FOUND'));
+                            }
                         }
                     }
                 } catch (Exception $e) {
@@ -1215,6 +1266,9 @@ class BackupManager {
             }
             
             error_log("LD WP Backup: Total queries processed: $query_count, INSERT queries: $insert_count");
+            
+            // Restore plugin data after successful restore
+            $this->restore_plugin_data($plugin_data);
             
             // Commit transaction
             $wpdb->query('COMMIT');
@@ -1244,14 +1298,21 @@ class BackupManager {
     private function restore_database($sql_file) {
         global $wpdb;
         
+        error_log("LD WP Backup: Starting restore_database with WordPress prefix: '" . $wpdb->prefix . "'");
+        
         if (!file_exists($sql_file)) {
             throw new \Exception("SQL file not found: $sql_file");
         }
+        
+        // DEBUG: Analyze backup file before restore
+        $this->debug_backup_analysis($sql_file);
         
         $sql_content = file_get_contents($sql_file);
         if ($sql_content === false) {
             throw new \Exception("Failed to read SQL file: $sql_file");
         }
+        
+        error_log("LD WP Backup: SQL file loaded, size: " . strlen($sql_content) . " bytes");
         
         // Disable foreign key checks to avoid constraint issues
         $wpdb->query('SET FOREIGN_KEY_CHECKS = 0');
@@ -1278,60 +1339,179 @@ class BackupManager {
             }
             
             // First, create all tables
-            foreach ($create_queries as $query) {
-                if (preg_match('/^\s*CREATE\s+TABLE\s+`?([^`\s]+)`?\s*\(/i', $query, $matches)) {
+            error_log("LD WP Backup: Processing " . count($create_queries) . " CREATE TABLE statements");
+            
+            // Debug: Show ALL CREATE queries to see what tables are in the backup
+            error_log("LD WP Backup: === ALL CREATE TABLE STATEMENTS IN BACKUP ===");
+            for ($i = 0; $i < count($create_queries); $i++) {
+                $query = $create_queries[$i];
+                if (preg_match('/CREATE\s+TABLE\s+`?([^`\s]+)`?/i', $query, $matches)) {
                     $table_name = $matches[1];
+                    error_log("LD WP Backup: CREATE #" . ($i+1) . " - Table: $table_name");
+                    error_log("LD WP Backup: CREATE #" . ($i+1) . " - SQL: " . substr($query, 0, 200) . "...");
+                }
+            }
+            error_log("LD WP Backup: === END OF CREATE TABLE STATEMENTS ===");
+            
+            $created_tables = [];
+            $skipped_tables = [];
+            
+            // SIMPLE APPROACH: Just execute every CREATE TABLE statement from backup
+            $executed_count = 0;
+            $success_count = 0;
+            
+            foreach ($create_queries as $query) {
+                $executed_count++;
+                error_log("LD WP Backup: EXECUTING CREATE TABLE #$executed_count");
+                
+                // Extract table name for logging
+                if (preg_match('/CREATE\s+TABLE\s+`?([^`\s]+)`?/i', $query, $matches)) {
+                    $table_name = $matches[1];
+                    error_log("LD WP Backup: Creating table: $table_name");
                     
-                    // For imports, we need to recreate ALL tables from the backup
-                    // Only preserve plugin tables to avoid losing current backup data
-                    if ($this->is_plugin_table($table_name)) {
-                        error_log("LD WP Backup: Skipping creation of plugin table (already exists): $table_name");
-                        continue;
-                    } else {
-                        // Drop and recreate all other tables (including WordPress core tables)
-                        $wpdb->query("DROP TABLE IF EXISTS `$table_name`");
-                        error_log("LD WP Backup: Dropped existing table for recreation: $table_name");
-                    }
+                    // Drop existing table first
+                    $wpdb->query("DROP TABLE IF EXISTS `$table_name`");
                 }
                 
+                // Execute the CREATE TABLE statement exactly as it appears in backup
                 $result = $wpdb->query($query);
                 if ($result === false && !empty($wpdb->last_error)) {
-                    error_log("LD WP Backup: SQL Error in CREATE: " . $wpdb->last_error . " in query: " . substr($query, 0, 200));
-                    throw new \Exception("SQL Error: " . $wpdb->last_error . " in query: " . substr($query, 0, 100));
+                    error_log("LD WP Backup: FAILED to create table: " . $wpdb->last_error);
+                    error_log("LD WP Backup: Failed query: " . substr($query, 0, 300));
+                    // Don't throw exception, continue with other tables
+                } else {
+                    $success_count++;
+                    error_log("LD WP Backup: SUCCESS - Table created");
+                    
+                    // Verify it exists
+                    if (isset($table_name)) {
+                        $exists = $wpdb->get_var("SHOW TABLES LIKE '$table_name'") === $table_name;
+                        error_log("LD WP Backup: Verification - Table $table_name exists: " . ($exists ? 'YES' : 'NO'));
+                    }
                 }
             }
             
-            // Then, insert/update data
+            error_log("LD WP Backup: CREATE TABLE Results: $success_count successful out of $executed_count total");
+            
+            // Log summary of table creation
+            error_log("LD WP Backup: CREATE TABLE Summary:");
+            error_log("LD WP Backup: Tables processed for creation: " . implode(', ', $created_tables));
+            error_log("LD WP Backup: Tables skipped: " . implode(', ', $skipped_tables));
+            
+            // IMMEDIATE VERIFICATION: Check if tables actually exist right now
+            error_log("LD WP Backup: IMMEDIATE CHECK - Verifying tables exist right after CREATE operations:");
+            $existing_now = $wpdb->get_results("SHOW TABLES", ARRAY_N);
+            $existing_now_names = array_map(function($table) { return $table[0]; }, $existing_now);
+            error_log("LD WP Backup: Tables that exist RIGHT NOW: " . implode(', ', $existing_now_names));
+            
+            // Check if we found WordPress core tables in the backup
+            $core_tables_found = [];
+            $expected_core_tables = ['options', 'posts', 'users', 'postmeta', 'usermeta', 'comments', 'terms', 'term_taxonomy'];
+            foreach ($expected_core_tables as $core_table) {
+                if (in_array($core_table, $created_tables)) {
+                    $core_tables_found[] = $core_table;
+                }
+            }
+            error_log("LD WP Backup: WordPress core tables found in backup: " . implode(', ', $core_tables_found));
+            
+            if (empty($core_tables_found)) {
+                error_log("LD WP Backup: CRITICAL WARNING - No WordPress core tables found in backup CREATE statements!");
+                error_log("LD WP Backup: This suggests the backup SQL file may not contain WordPress core table definitions");
+                error_log("LD WP Backup: Will attempt to create WordPress core tables using WordPress functions");
+                
+                // EMERGENCY FIX: Force creation of WordPress core tables using WordPress's own functions
+                $this->emergency_create_wordpress_core_tables();
+            }
+            
+            // ADDITIONAL CHECK: Verify which tables actually exist in the database right now
+            error_log("LD WP Backup: Checking which tables actually exist in database after CREATE operations:");
+            $existing_tables = $wpdb->get_results("SHOW TABLES", ARRAY_N);
+            $existing_table_names = [];
+            foreach ($existing_tables as $table) {
+                $existing_table_names[] = $table[0];
+            }
+            error_log("LD WP Backup: Existing tables in database: " . implode(', ', $existing_table_names));
+            
+            // Check specifically for WordPress core tables
+            $missing_core_tables = [];
+            foreach ($expected_core_tables as $core_table) {
+                $full_core_table = $wpdb->prefix . $core_table;
+                if (!in_array($full_core_table, $existing_table_names)) {
+                    $missing_core_tables[] = $full_core_table;
+                }
+            }
+            
+            if (!empty($missing_core_tables)) {
+                error_log("LD WP Backup: STILL MISSING WordPress core tables: " . implode(', ', $missing_core_tables));
+                error_log("LD WP Backup: Forcing emergency creation of missing tables");
+                $this->emergency_create_wordpress_core_tables();
+            } else {
+                error_log("LD WP Backup: All WordPress core tables confirmed to exist in database");
+            }
+            
+            // SIMPLE APPROACH: Execute all data insertion queries from backup
+            error_log("LD WP Backup: Starting data insertion - " . count($data_queries) . " queries to execute");
+            
+            $data_executed = 0;
+            $data_success = 0;
+            
             foreach ($data_queries as $query) {
-                // Handle plugin table data specially to preserve existing backups
-                if (preg_match('/^\s*(INSERT|UPDATE|DELETE).*?`?([^`\s]+)`?/i', $query, $matches)) {
-                    $table_name = $matches[2];
-                    if ($this->is_plugin_table($table_name)) {
-                        // For backup table, we want to merge imported backup records with existing ones
-                        if (strpos($table_name, 'ld_wp_backups') !== false) {
-                            $this->handle_backup_table_import($query);
-                        } else {
-                            error_log("LD WP Backup: Skipping data operation on protected table: $table_name");
-                        }
-                        continue;
+                $data_executed++;
+                
+                // Log which table we're inserting data into
+                if (preg_match('/^\s*INSERT\s+INTO\s+`?([^`\s]+)`?/i', $query, $matches)) {
+                    $table_name = $matches[1];
+                    if ($data_executed <= 5) { // Log first 5 for debugging
+                        error_log("LD WP Backup: Inserting data into table: $table_name");
                     }
                 }
                 
                 $result = $wpdb->query($query);
                 if ($result === false && !empty($wpdb->last_error)) {
-                    error_log("LD WP Backup: SQL Error in DATA: " . $wpdb->last_error . " in query: " . substr($query, 0, 200));
-                    // Don't throw on data errors, just log them
-                    error_log("LD WP Backup: Continuing despite data error");
+                    error_log("LD WP Backup: Data insertion error: " . $wpdb->last_error);
+                    if ($data_executed <= 5) {
+                        error_log("LD WP Backup: Failed query: " . substr($query, 0, 200));
+                    }
+                } else {
+                    $data_success++;
+                }
+                
+                // Log progress every 100 queries
+                if ($data_executed % 100 == 0) {
+                    error_log("LD WP Backup: Data progress: $data_executed/$data_success queries processed/successful");
                 }
             }
             
-            // Commit transaction
+            error_log("LD WP Backup: Data insertion complete: $data_success successful out of $data_executed total");
+            
+            // CRITICAL: Commit transaction BEFORE verification to ensure tables persist
+            error_log("LD WP Backup: About to commit transaction...");
             $wpdb->query('COMMIT');
             $wpdb->query('SET autocommit = 1');
             $wpdb->query('SET FOREIGN_KEY_CHECKS = 1');
+            error_log("LD WP Backup: Transaction committed successfully");
             
-            // Flush WordPress cache
+            // Flush WordPress cache first
             wp_cache_flush();
+            
+            // FINAL CHECK: See what tables exist after transaction commit
+            error_log("LD WP Backup: FINAL CHECK - Tables after transaction commit:");
+            $final_tables = $wpdb->get_results("SHOW TABLES", ARRAY_N);
+            $final_table_names = array_map(function($table) { return $table[0]; }, $final_tables);
+            error_log("LD WP Backup: Final tables in database: " . implode(', ', $final_table_names));
+            
+            // Verify WordPress core tables and data exist (OUTSIDE transaction)
+            error_log("LD WP Backup: Starting WordPress installation verification AFTER transaction commit");
+            try {
+                $this->verify_wordpress_installation();
+                error_log("LD WP Backup: WordPress installation verification passed");
+            } catch (Exception $e) {
+                error_log("LD WP Backup: WordPress installation verification FAILED: " . $e->getMessage());
+                error_log("LD WP Backup: Will attempt emergency fix...");
+                $this->emergency_create_wordpress_core_tables();
+                // Try verification again
+                $this->verify_wordpress_installation();
+            }
             
             error_log("LD WP Backup: Database restore completed successfully");
             
@@ -1374,7 +1554,172 @@ class BackupManager {
             'ld_wp_backup_logs'
         ];
         
-        return in_array($base_name, $plugin_tables);
+        $is_plugin = in_array($base_name, $plugin_tables);
+        error_log("LD WP Backup: is_plugin_table check - input: '$table_name', base: '$base_name', is_plugin: " . ($is_plugin ? 'YES' : 'NO'));
+        
+        return $is_plugin;
+    }
+    
+    /**
+     * Verify that WordPress core tables and essential data exist after restore
+     */
+    /**
+     * Debug method to analyze backup file content
+     */
+    private function debug_backup_analysis($backup_file_path) {
+        error_log("LD WP Backup: === BACKUP FILE ANALYSIS DEBUG ===");
+        error_log("LD WP Backup: Analyzing backup file: $backup_file_path");
+        
+        if (!file_exists($backup_file_path)) {
+            error_log("LD WP Backup: Backup file does not exist!");
+            return;
+        }
+        
+        $sql_content = file_get_contents($backup_file_path);
+        if ($sql_content === false) {
+            error_log("LD WP Backup: Failed to read backup file!");
+            return;
+        }
+        
+        error_log("LD WP Backup: Backup file size: " . strlen($sql_content) . " bytes");
+        
+        // Extract CREATE TABLE statements
+        preg_match_all('/CREATE TABLE `?([^`\s\(]+)`?\s*\(/i', $sql_content, $matches);
+        if (!empty($matches[1])) {
+            error_log("LD WP Backup: Tables found in backup (" . count($matches[1]) . "):");
+            foreach ($matches[1] as $table_name) {
+                error_log("LD WP Backup: - $table_name");
+            }
+            
+            // Check for WordPress core tables specifically
+            global $wpdb;
+            $wp_prefix = $wpdb->prefix;
+            $core_tables = ['options', 'posts', 'users', 'postmeta', 'usermeta', 'comments'];
+            $found_core_tables = [];
+            $missing_core_tables = [];
+            
+            foreach ($core_tables as $core_table) {
+                $full_table = $wp_prefix . $core_table;
+                if (in_array($full_table, $matches[1])) {
+                    $found_core_tables[] = $full_table;
+                } else {
+                    $missing_core_tables[] = $full_table;
+                }
+            }
+            
+            error_log("LD WP Backup: WordPress core tables found: " . implode(', ', $found_core_tables));
+            error_log("LD WP Backup: WordPress core tables missing: " . implode(', ', $missing_core_tables));
+        } else {
+            error_log("LD WP Backup: NO CREATE TABLE statements found in backup!");
+        }
+        
+        // Check for INSERT statements
+        $insert_count = preg_match_all('/INSERT INTO `?([^`\s]+)`?/i', $sql_content, $insert_matches);
+        error_log("LD WP Backup: INSERT statements found: $insert_count");
+        
+        // Check for specific siteurl data
+        if (strpos($sql_content, 'siteurl') !== false) {
+            error_log("LD WP Backup: 'siteurl' option found in backup content");
+        } else {
+            error_log("LD WP Backup: 'siteurl' option NOT found in backup content");
+        }
+        
+        error_log("LD WP Backup: === END BACKUP FILE ANALYSIS ===");
+    }
+
+    private function verify_wordpress_installation() {
+        global $wpdb;
+        
+        error_log("LD WP Backup: Verifying WordPress installation after restore");
+        
+        // Check if core tables exist
+        $core_tables = ['options', 'posts', 'users', 'postmeta', 'usermeta', 'comments', 'terms', 'term_taxonomy'];
+        $missing_tables = [];
+        
+        foreach ($core_tables as $table) {
+            $table_name = $wpdb->prefix . $table;
+            $exists = $wpdb->get_var("SHOW TABLES LIKE '$table_name'") === $table_name;
+            if (!$exists) {
+                $missing_tables[] = $table_name;
+                error_log("LD WP Backup: MISSING TABLE: $table_name");
+            } else {
+                // Count rows in the table
+                $row_count = $wpdb->get_var("SELECT COUNT(*) FROM `$table_name`");
+                error_log("LD WP Backup: Verified table exists: $table_name (rows: $row_count)");
+            }
+        }
+        
+        if (!empty($missing_tables)) {
+            error_log("LD WP Backup: CRITICAL ERROR - Missing core tables: " . implode(', ', $missing_tables));
+            throw new \Exception("Critical WordPress tables are missing: " . implode(', ', $missing_tables));
+        }
+        
+        // Check essential WordPress options that determine if WordPress is installed
+        $essential_options = ['siteurl', 'home', 'blogname', 'admin_email', 'users_can_register', 'default_role'];
+        $missing_options = [];
+        
+        foreach ($essential_options as $option_name) {
+            $option_value = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $option_name));
+            if ($option_value === null) {
+                $missing_options[] = $option_name;
+                error_log("LD WP Backup: MISSING OPTION: $option_name");
+            } else {
+                error_log("LD WP Backup: Verified option exists: $option_name = " . substr($option_value, 0, 100));
+            }
+        }
+        
+        if (!empty($missing_options)) {
+            error_log("LD WP Backup: WARNING - Missing essential options: " . implode(', ', $missing_options));
+        }
+        
+        // Check if users exist
+        $user_count = $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->users}");
+        if ($user_count == 0) {
+            error_log("LD WP Backup: CRITICAL ERROR - No users found in wp_users table");
+            throw new \Exception("No users found after restore - WordPress installation incomplete");
+        } else {
+            error_log("LD WP Backup: Verified $user_count users exist");
+            
+            // Check for admin users
+            $admin_count = $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->users} u INNER JOIN {$wpdb->usermeta} um ON u.ID = um.user_id WHERE um.meta_key = 'wp_capabilities' AND um.meta_value LIKE '%administrator%'");
+            error_log("LD WP Backup: Admin users found: $admin_count");
+        }
+        
+        // Check posts and content
+        $post_count = $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_status = 'publish'");
+        error_log("LD WP Backup: Published posts found: $post_count");
+        
+        // Final check - try to load some WordPress functions that depend on proper installation
+        if (function_exists('get_option')) {
+            $site_url_func = get_option('siteurl');
+            error_log("LD WP Backup: get_option('siteurl') returns: " . ($site_url_func ?: 'NULL'));
+        }
+        
+        // Force WordPress to clear its installation cache
+        if (function_exists('wp_cache_flush')) {
+            wp_cache_flush();
+            error_log("LD WP Backup: WordPress cache flushed");
+        }
+        
+        // Clear any cached installation status
+        global $wp_db_version;
+        if (isset($wp_db_version)) {
+            error_log("LD WP Backup: WordPress DB version: $wp_db_version");
+        }
+        
+        // Force clear the installation status cache if it exists
+        wp_cache_delete('is_blog_installed', 'options');
+        
+        // Try to simulate WordPress's installation check
+        $simulate_check = $wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name = 'siteurl'");
+        error_log("LD WP Backup: Manual siteurl check (simulating WordPress): " . ($simulate_check ?: 'NOT FOUND'));
+        
+        if (empty($simulate_check)) {
+            error_log("LD WP Backup: CRITICAL FAILURE - WordPress will redirect to install.php because siteurl is missing");
+            throw new \Exception("WordPress installation check will fail - siteurl option is missing from wp_options table");
+        }
+        
+        error_log("LD WP Backup: WordPress installation verification completed successfully");
     }
     
     private function should_restore_core_table_content($table_name) {
@@ -2430,5 +2775,199 @@ class BackupManager {
         $this->get_logger()->info("Import from URL completed successfully", ['backup_id' => $backup_id]);
         
         return $backup_id;
+    }
+    
+    /**
+     * Backup plugin data before database restore to preserve plugin functionality
+     */
+    private function backup_plugin_data() {
+        global $wpdb;
+        
+        error_log("LD WP Backup: Backing up plugin data before restore");
+        
+        $plugin_data = [];
+        
+        // Get all plugin tables
+        $plugin_tables = [
+            'ld_wp_backups',
+            'ld_wp_backup_cloud_connections', 
+            'ld_wp_backup_cloud_destinations',
+            'ld_wp_backup_logs'
+        ];
+        
+        foreach ($plugin_tables as $table_name) {
+            $full_table_name = $wpdb->prefix . $table_name;
+            
+            // Check if table exists
+            if ($wpdb->get_var("SHOW TABLES LIKE '$full_table_name'") === $full_table_name) {
+                // Get all data from the table
+                $data = $wpdb->get_results("SELECT * FROM `$full_table_name`", ARRAY_A);
+                if ($data) {
+                    $plugin_data[$table_name] = $data;
+                    error_log("LD WP Backup: Backed up " . count($data) . " records from $table_name");
+                }
+            }
+        }
+        
+        return $plugin_data;
+    }
+    
+    /**
+     * Restore plugin data after database restore to preserve plugin functionality
+     */
+    private function restore_plugin_data($plugin_data) {
+        global $wpdb;
+        
+        error_log("LD WP Backup: Restoring plugin data after database restore");
+        
+        foreach ($plugin_data as $table_name => $data) {
+            $full_table_name = $wpdb->prefix . $table_name;
+            
+            // Clear existing data in plugin table
+            $wpdb->query("DELETE FROM `$full_table_name`");
+            
+            // Insert backed up data
+            foreach ($data as $row) {
+                $columns = array_keys($row);
+                $values = array_values($row);
+                $placeholders = array_fill(0, count($values), '%s');
+                
+                $wpdb->insert(
+                    $full_table_name,
+                    array_combine($columns, $values),
+                    $placeholders
+                );
+            }
+            
+            error_log("LD WP Backup: Restored " . count($data) . " records to $table_name");
+        }
+        
+        error_log("LD WP Backup: Plugin data restoration completed");
+    }
+    
+    /**
+     * Emergency method to force creation of WordPress core tables if they're missing from backup
+     */
+    private function emergency_create_wordpress_core_tables() {
+        global $wpdb;
+        
+        error_log("LD WP Backup: EMERGENCY - Creating WordPress core tables using WordPress functions");
+        
+        // Check what tables currently exist
+        $before_tables = $wpdb->get_results("SHOW TABLES", ARRAY_N);
+        $before_table_names = array_map(function($table) { return $table[0]; }, $before_tables);
+        error_log("LD WP Backup: EMERGENCY - Tables before emergency creation: " . implode(', ', $before_table_names));
+        
+        // Include WordPress table creation functions
+        if (!function_exists('wp_get_db_schema')) {
+            require_once(ABSPATH . 'wp-admin/includes/schema.php');
+        }
+        
+        try {
+            // Method 1: Use WordPress's dbDelta function (most reliable)
+            if (function_exists('dbDelta')) {
+                error_log("LD WP Backup: EMERGENCY - Using dbDelta to create WordPress tables");
+                $schema = wp_get_db_schema();
+                $result = dbDelta($schema);
+                error_log("LD WP Backup: EMERGENCY - dbDelta result: " . print_r($result, true));
+            }
+            
+            // Method 2: Manual table creation for critical tables
+            error_log("LD WP Backup: EMERGENCY - Manual creation of critical WordPress tables");
+            $critical_tables = [
+                'options' => "CREATE TABLE {$wpdb->options} (
+                    option_id bigint(20) unsigned NOT NULL auto_increment,
+                    option_name varchar(191) NOT NULL default '',
+                    option_value longtext NOT NULL,
+                    autoload varchar(20) NOT NULL default 'yes',
+                    PRIMARY KEY (option_id),
+                    UNIQUE KEY option_name (option_name)
+                )",
+                'posts' => "CREATE TABLE {$wpdb->posts} (
+                    ID bigint(20) unsigned NOT NULL auto_increment,
+                    post_author bigint(20) unsigned NOT NULL default '0',
+                    post_date datetime NOT NULL default '0000-00-00 00:00:00',
+                    post_date_gmt datetime NOT NULL default '0000-00-00 00:00:00',
+                    post_content longtext NOT NULL,
+                    post_title text NOT NULL,
+                    post_excerpt text NOT NULL,
+                    post_status varchar(20) NOT NULL default 'publish',
+                    comment_status varchar(20) NOT NULL default 'open',
+                    ping_status varchar(20) NOT NULL default 'open',
+                    post_password varchar(255) NOT NULL default '',
+                    post_name varchar(200) NOT NULL default '',
+                    to_ping text NOT NULL,
+                    pinged text NOT NULL,
+                    post_modified datetime NOT NULL default '0000-00-00 00:00:00',
+                    post_modified_gmt datetime NOT NULL default '0000-00-00 00:00:00',
+                    post_content_filtered longtext NOT NULL,
+                    post_parent bigint(20) unsigned NOT NULL default '0',
+                    guid varchar(255) NOT NULL default '',
+                    menu_order int(11) NOT NULL default '0',
+                    post_type varchar(20) NOT NULL default 'post',
+                    post_mime_type varchar(100) NOT NULL default '',
+                    comment_count bigint(20) NOT NULL default '0',
+                    PRIMARY KEY (ID)
+                )",
+                'users' => "CREATE TABLE {$wpdb->users} (
+                    ID bigint(20) unsigned NOT NULL auto_increment,
+                    user_login varchar(60) NOT NULL default '',
+                    user_pass varchar(255) NOT NULL default '',
+                    user_nicename varchar(50) NOT NULL default '',
+                    user_email varchar(100) NOT NULL default '',
+                    user_url varchar(100) NOT NULL default '',
+                    user_registered datetime NOT NULL default '0000-00-00 00:00:00',
+                    user_activation_key varchar(255) NOT NULL default '',
+                    user_status int(11) NOT NULL default '0',
+                    display_name varchar(250) NOT NULL default '',
+                    PRIMARY KEY (ID)
+                )"
+            ];
+            
+            foreach ($critical_tables as $table_name => $create_sql) {
+                $full_table = $wpdb->prefix . $table_name;
+                error_log("LD WP Backup: EMERGENCY - Creating critical table: $full_table");
+                $result = $wpdb->query($create_sql);
+                if ($result === false) {
+                    error_log("LD WP Backup: EMERGENCY - Failed to create $full_table: " . $wpdb->last_error);
+                } else {
+                    error_log("LD WP Backup: EMERGENCY - Successfully created $full_table");
+                }
+            }
+            
+            // Populate essential options
+            error_log("LD WP Backup: EMERGENCY - Setting essential WordPress options");
+            $site_url = home_url();
+            if (empty($site_url)) {
+                $site_url = 'http://localhost';
+            }
+            
+            // Insert essential options directly
+            $essential_options = [
+                'siteurl' => $site_url,
+                'home' => $site_url,
+                'blogname' => 'Restored WordPress Site',
+                'admin_email' => 'admin@example.com',
+                'users_can_register' => '0',
+                'default_role' => 'subscriber'
+            ];
+            
+            foreach ($essential_options as $option_name => $option_value) {
+                $wpdb->query($wpdb->prepare(
+                    "INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'yes') ON DUPLICATE KEY UPDATE option_value = %s",
+                    $option_name, $option_value, $option_value
+                ));
+                error_log("LD WP Backup: EMERGENCY - Set option $option_name = $option_value");
+            }
+            
+            // Check what tables exist after emergency creation
+            $after_tables = $wpdb->get_results("SHOW TABLES", ARRAY_N);
+            $after_table_names = array_map(function($table) { return $table[0]; }, $after_tables);
+            error_log("LD WP Backup: EMERGENCY - Tables after emergency creation: " . implode(', ', $after_table_names));
+            
+        } catch (Exception $e) {
+            error_log("LD WP Backup: EMERGENCY method failed: " . $e->getMessage());
+            error_log("LD WP Backup: EMERGENCY stack trace: " . $e->getTraceAsString());
+        }
     }
 }

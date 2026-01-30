@@ -266,20 +266,30 @@ class AdminPage {
                                         </span>
                                     </td>
                                     <td>
-                                        <?php echo esc_html(date('Y-m-d H:i:s', strtotime($backup['created_at']))); ?>
+                                        <?php echo esc_html($this->format_backup_date($backup['created_at'])); ?>
                                     </td>
                                     <td>
-                                        <?php if ($backup['cloud_provider']): ?>
-                                            <span class="backup-location backup-location-cloud">
-                                                <span class="dashicons dashicons-cloud"></span>
-                                                <?php echo esc_html(ucfirst($backup['cloud_provider'])); ?>
-                                            </span>
-                                        <?php else: ?>
-                                            <span class="backup-location backup-location-local">
-                                                <span class="dashicons dashicons-admin-home"></span>
-                                                <?php _e('Local', 'ld-wp-backup'); ?>
-                                            </span>
-                                        <?php endif; ?>
+                                        <div class="backup-locations">
+                                            <?php if (!empty($backup['destinations'])): ?>
+                                                <?php 
+                                                $location_names = [];
+                                                foreach ($backup['destinations'] as $destination) {
+                                                    // Avoid duplicate provider names
+                                                    if (!in_array($destination['name'], $location_names)) {
+                                                        $location_names[] = $destination['name'];
+                                                    }
+                                                }
+                                                echo esc_html(implode(', ', $location_names));
+                                                ?>
+                                            <?php else: ?>
+                                                <!-- Legacy fallback -->
+                                                <?php if ($backup['cloud_provider']): ?>
+                                                    <?php echo esc_html($this->get_provider_display_name($backup['cloud_provider'])); ?>
+                                                <?php else: ?>
+                                                    <?php _e('Local Storage', 'ld-wp-backup'); ?>
+                                                <?php endif; ?>
+                                            <?php endif; ?>
+                                        </div>
                                     </td>
                                     <td>
                                         <div class="backup-actions">
@@ -316,6 +326,92 @@ class AdminPage {
             </div>
         </div>
         
+        <!-- Backup Destination Selection Modal -->
+        <div id="ld-wp-backup-destination-modal" class="ld-wp-backup-modal hidden">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h2><?php _e('Select Backup Destinations', 'ld-wp-backup'); ?></h2>
+                    <button class="modal-close">&times;</button>
+                </div>
+                <div class="modal-body">
+                    <p class="modal-description"><?php _e('Choose where to store your backup. You can select multiple destinations.', 'ld-wp-backup'); ?></p>
+                    
+                    <div class="destination-options">
+                        <!-- Local Storage Option -->
+                        <div class="destination-option">
+                            <div class="destination-info">
+                                <div class="destination-icon">
+                                    <span class="dashicons dashicons-admin-home"></span>
+                                </div>
+                                <div class="destination-details">
+                                    <h4><?php _e('Local Storage', 'ld-wp-backup'); ?></h4>
+                                    <p><?php _e('Store backup on your server', 'ld-wp-backup'); ?></p>
+                                </div>
+                            </div>
+                            <div class="destination-toggle">
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="local-storage" name="backup-destinations[]" value="local" checked>
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+                        </div>
+
+                        <?php
+                        // Get configured cloud connections
+                        $connection_manager = new \LdWpBackup\Storage\CloudConnectionManager();
+                        $connections = $connection_manager->get_connections(true); // Only enabled connections
+                        $storage_factory = new \LdWpBackup\Storage\StorageFactory();
+                        
+                        if (!empty($connections)):
+                            foreach ($connections as $connection):
+                                $provider_info = $storage_factory->get_provider_info($connection['provider']);
+                                $provider_name = $provider_info ? $provider_info['name'] : ucfirst($connection['provider']);
+                        ?>
+                        <div class="destination-option">
+                            <div class="destination-info">
+                                <div class="destination-icon">
+                                    <span class="dashicons dashicons-cloud"></span>
+                                </div>
+                                <div class="destination-details">
+                                    <h4><?php echo esc_html($connection['name']); ?></h4>
+                                    <p><?php echo esc_html($provider_name); ?></p>
+                                </div>
+                            </div>
+                            <div class="destination-toggle">
+                                <label class="toggle-switch">
+                                    <input type="checkbox" name="backup-destinations[]" value="<?php echo esc_attr($connection['connection_id']); ?>">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+                        </div>
+                        <?php 
+                            endforeach;
+                        else:
+                        ?>
+                        <div class="destination-option disabled">
+                            <div class="destination-info">
+                                <div class="destination-icon">
+                                    <span class="dashicons dashicons-cloud"></span>
+                                </div>
+                                <div class="destination-details">
+                                    <h4><?php _e('No Cloud Connections', 'ld-wp-backup'); ?></h4>
+                                    <p><?php _e('Configure cloud storage connections to see more options', 'ld-wp-backup'); ?></p>
+                                    <a href="<?php echo admin_url('admin.php?page=ld-wp-backup-cloud'); ?>" class="button button-small">
+                                        <?php _e('Configure Cloud Storage', 'ld-wp-backup'); ?>
+                                    </a>
+                                </div>
+                            </div>
+                        </div>
+                        <?php endif; ?>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button class="button button-secondary modal-cancel"><?php _e('Cancel', 'ld-wp-backup'); ?></button>
+                    <button class="button button-primary" id="create-backup-btn" disabled><?php _e('Create Backup', 'ld-wp-backup'); ?></button>
+                </div>
+            </div>
+        </div>
+
         <!-- Import Backup Modal -->
         <div id="ld-wp-backup-import-modal" class="ld-wp-backup-modal hidden">
             <div class="modal-content">
@@ -380,10 +476,16 @@ class AdminPage {
             wp_die(__('You do not have sufficient permissions to access this page.', 'ld-wp-backup'));
         }
         
+        $connection_manager = new \LdWpBackup\Storage\CloudConnectionManager();
         $storage_factory = new \LdWpBackup\Storage\StorageFactory();
+        $connections = $connection_manager->get_connections();
         $providers = $storage_factory->get_available_providers();
-        $current_provider = get_option('ld_wp_backup_cloud_storage_provider', '');
-        $current_config = get_option('ld_wp_backup_cloud_storage_config', []);
+        
+        // Group connections by provider for display
+        $connections_by_provider = [];
+        foreach ($connections as $connection) {
+            $connections_by_provider[$connection['provider']][] = $connection;
+        }
         ?>
         <div class="wrap ld-wp-backup-wrap">
             <h1><?php _e('Cloud Storage', 'ld-wp-backup'); ?></h1>
@@ -392,124 +494,151 @@ class AdminPage {
                 <div class="form-field">
                     <label for="cloud_storage_enabled">
                         <input type="checkbox" id="cloud_storage_enabled" name="cloud_storage_enabled" value="1" 
-                               <?php checked(get_option('ld_wp_backup_cloud_storage_enabled', false)); ?>>
+                               <?php checked(!empty($connections)); ?>>
                         <?php _e('Enable Cloud Storage', 'ld-wp-backup'); ?>
                     </label>
-                    <p class="description"><?php _e('Enable this option to automatically upload backups to your chosen cloud storage provider.', 'ld-wp-backup'); ?></p>
+                    <p class="description"><?php _e('Enable this option to automatically upload backups to your chosen cloud storage providers.', 'ld-wp-backup'); ?></p>
                 </div>
             </div>
             
             <div class="ld-wp-backup-cloud-providers" id="cloud-providers-section">
-                <h2><?php _e('Choose Your Cloud Storage Provider', 'ld-wp-backup'); ?></h2>
+                <h2><?php _e('Choose Your Cloud Storage Providers', 'ld-wp-backup'); ?></h2>
                 
                 <div class="providers-grid">
                     <?php foreach ($providers as $provider): ?>
-                        <?php $provider_info = $storage_factory->get_provider_info($provider); ?>
-                        <div class="provider-card <?php echo $current_provider === $provider ? 'active' : ''; ?>" data-provider="<?php echo esc_attr($provider); ?>">
+                        <?php 
+                        $provider_info = $storage_factory->get_provider_info($provider);
+                        $provider_connections = $connections_by_provider[$provider] ?? [];
+                        $has_connections = !empty($provider_connections);
+                        $enabled_connections = array_filter($provider_connections, function($conn) { return $conn['enabled']; });
+                        $has_enabled_connections = !empty($enabled_connections);
+                        ?>
+                        <div class="provider-card <?php echo $has_enabled_connections ? 'active' : ''; ?>" data-provider="<?php echo esc_attr($provider); ?>">
                             <div class="provider-icon">
-                                <img src="<?php echo LD_WP_BACKUP_PLUGIN_URL . 'assets/images/providers/' . $provider_info['icon']; ?>" alt="<?php echo esc_attr($provider_info['name']); ?>">
+                                <img src="<?php echo LD_WP_BACKUP_PLUGIN_URL . 'assets/images/providers/' . $provider_info['icon']; ?>" alt="<?php echo esc_attr($provider_info['name']); ?>" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
+                                <span class="dashicons dashicons-cloud" style="display:none; font-size: 40px; color: #666;"></span>
                             </div>
                             <div class="provider-name"><?php echo esc_html($provider_info['name']); ?></div>
-                            <?php if ($current_provider === $provider): ?>
+                            
+                            <?php if ($has_enabled_connections): ?>
                                 <div class="provider-status">
                                     <span class="dashicons dashicons-yes-alt"></span>
-                                    <?php _e('Connected', 'ld-wp-backup'); ?>
+                                    <?php 
+                                    $connection_count = count($enabled_connections);
+                                    printf(
+                                        _n('%d Connection', '%d Connections', $connection_count, 'ld-wp-backup'), 
+                                        $connection_count
+                                    ); 
+                                    ?>
+                                </div>
+                            <?php elseif ($has_connections): ?>
+                                <div class="provider-status disabled">
+                                    <span class="dashicons dashicons-minus"></span>
+                                    <?php _e('Disabled', 'ld-wp-backup'); ?>
                                 </div>
                             <?php endif; ?>
+                            
+                            <div class="provider-overlay">
+                                <button class="configure-provider-btn" data-provider="<?php echo esc_attr($provider); ?>">
+                                    <span class="dashicons dashicons-admin-settings"></span>
+                                    <?php _e('Configure', 'ld-wp-backup'); ?>
+                                </button>
+                            </div>
                         </div>
                     <?php endforeach; ?>
                 </div>
                 
+                <!-- Provider Configuration Sections -->
                 <div class="provider-config">
                     <?php foreach ($providers as $provider): ?>
-                        <?php $provider_info = $storage_factory->get_provider_info($provider); ?>
-                        <div class="provider-config-section <?php echo $current_provider === $provider ? 'active' : ''; ?>" data-provider="<?php echo esc_attr($provider); ?>">
-                            <h3><?php echo esc_html($provider_info['name']); ?> <?php _e('Configuration', 'ld-wp-backup'); ?></h3>
+                        <?php 
+                        $provider_info = $storage_factory->get_provider_info($provider);
+                        $provider_connections = $connections_by_provider[$provider] ?? [];
+                        ?>
+                        <div class="provider-config-section" data-provider="<?php echo esc_attr($provider); ?>">
+                            <h3><?php echo esc_html($provider_info['name']); ?> <?php _e('Connections', 'ld-wp-backup'); ?></h3>
                             
-                            <form class="provider-config-form" data-provider="<?php echo esc_attr($provider); ?>">
-                                <?php foreach ($provider_info['fields'] as $field_name => $field_info): ?>
-                                    <div class="form-field">
-                                        <label for="<?php echo esc_attr($provider . '_' . $field_name); ?>">
-                                            <?php echo esc_html($field_info['label']); ?>
-                                            <?php if ($field_info['required']): ?>
-                                                <span class="required">*</span>
-                                            <?php endif; ?>
-                                        </label>
-                                        
-                                        <?php
-                                        $field_value = $current_config[$field_name] ?? ($field_info['default'] ?? '');
-                                        
-                                        switch ($field_info['type']) {
-                                            case 'text':
-                                            case 'password':
-                                            case 'email':
-                                            case 'url':
-                                            case 'number':
-                                                ?>
-                                                <input 
-                                                    type="<?php echo esc_attr($field_info['type']); ?>" 
-                                                    id="<?php echo esc_attr($provider . '_' . $field_name); ?>" 
-                                                    name="<?php echo esc_attr($field_name); ?>" 
-                                                    value="<?php echo esc_attr($field_value); ?>"
-                                                    <?php echo $field_info['required'] ? 'required' : ''; ?>
-                                                >
-                                                <?php
-                                                break;
-                                            case 'textarea':
-                                                ?>
-                                                <textarea 
-                                                    id="<?php echo esc_attr($provider . '_' . $field_name); ?>" 
-                                                    name="<?php echo esc_attr($field_name); ?>" 
-                                                    rows="4"
-                                                    <?php echo $field_info['required'] ? 'required' : ''; ?>
-                                                ><?php echo esc_textarea($field_value); ?></textarea>
-                                                <?php
-                                                break;
-                                            case 'select':
-                                                ?>
-                                                <select 
-                                                    id="<?php echo esc_attr($provider . '_' . $field_name); ?>" 
-                                                    name="<?php echo esc_attr($field_name); ?>"
-                                                    <?php echo $field_info['required'] ? 'required' : ''; ?>
-                                                >
-                                                    <?php foreach ($field_info['options'] as $option_value => $option_label): ?>
-                                                        <option value="<?php echo esc_attr($option_value); ?>" <?php selected($field_value, $option_value); ?>>
-                                                            <?php echo esc_html($option_label); ?>
-                                                        </option>
-                                                    <?php endforeach; ?>
-                                                </select>
-                                                <?php
-                                                break;
-                                            case 'checkbox':
-                                                ?>
-                                                <label class="checkbox-label">
-                                                    <input 
-                                                        type="checkbox" 
-                                                        id="<?php echo esc_attr($provider . '_' . $field_name); ?>" 
-                                                        name="<?php echo esc_attr($field_name); ?>" 
-                                                        value="1"
-                                                        <?php checked($field_value, 1); ?>
-                                                    >
-                                                    <?php echo esc_html($field_info['label']); ?>
-                                                </label>
-                                                <?php
-                                                break;
-                                        }
-                                        ?>
+                            <div class="provider-connections">
+                                <?php if (empty($provider_connections)): ?>
+                                    <div class="no-connections">
+                                        <p><?php _e('No connections configured for this provider.', 'ld-wp-backup'); ?></p>
                                     </div>
-                                <?php endforeach; ?>
-                                
-                                <div class="form-actions">
-                                    <button type="button" class="button button-secondary test-connection" data-provider="<?php echo esc_attr($provider); ?>">
-                                        <?php _e('Test Connection', 'ld-wp-backup'); ?>
-                                    </button>
-                                    <button type="submit" class="button button-primary">
-                                        <?php _e('Save Configuration', 'ld-wp-backup'); ?>
-                                    </button>
-                                </div>
-                            </form>
+                                <?php else: ?>
+                                    <div class="connections-list">
+                                        <?php foreach ($provider_connections as $connection): ?>
+                                            <div class="connection-item <?php echo $connection['enabled'] ? 'enabled' : 'disabled'; ?>" data-connection-id="<?php echo esc_attr($connection['connection_id']); ?>">
+                                                <div class="connection-details">
+                                                    <h4><?php echo esc_html($connection['name']); ?></h4>
+                                                    <span class="connection-status-label">
+                                                        <?php echo $connection['enabled'] ? __('Enabled', 'ld-wp-backup') : __('Disabled', 'ld-wp-backup'); ?>
+                                                    </span>
+                                                </div>
+                                                <div class="connection-actions">
+                                                    <button class="button button-small test-connection-btn" data-connection-id="<?php echo esc_attr($connection['connection_id']); ?>" title="<?php echo $connection['enabled'] ? __('Test this connection', 'ld-wp-backup') : __('Test this connection (currently disabled)', 'ld-wp-backup'); ?>">
+                                                        <?php _e('Test', 'ld-wp-backup'); ?>
+                                                    </button>
+                                                    <button class="button button-small edit-connection-btn" data-connection-id="<?php echo esc_attr($connection['connection_id']); ?>">
+                                                        <?php _e('Edit', 'ld-wp-backup'); ?>
+                                                    </button>
+                                                    <button class="button button-small toggle-connection-btn" data-connection-id="<?php echo esc_attr($connection['connection_id']); ?>" data-enabled="<?php echo $connection['enabled'] ? '1' : '0'; ?>">
+                                                        <?php echo $connection['enabled'] ? __('Disable', 'ld-wp-backup') : __('Enable', 'ld-wp-backup'); ?>
+                                                    </button>
+                                                    <button class="button button-small button-link-delete delete-connection-btn" data-connection-id="<?php echo esc_attr($connection['connection_id']); ?>">
+                                                        <?php _e('Delete', 'ld-wp-backup'); ?>
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        <?php endforeach; ?>
+                                    </div>
+                                <?php endif; ?>
+                            </div>
+                            
+                            <div class="provider-add-connection">
+                                <button class="button button-primary add-connection-btn" data-provider="<?php echo esc_attr($provider); ?>">
+                                    <span class="dashicons dashicons-plus-alt"></span>
+                                    <?php _e('Add New Connection', 'ld-wp-backup'); ?>
+                                </button>
+                            </div>
                         </div>
                     <?php endforeach; ?>
+                </div>
+            </div>
+        </div>
+        
+        <!-- Add/Edit Connection Modal -->
+        <div id="cloud-connection-modal" class="ld-wp-backup-modal hidden">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h2 id="modal-title"><?php _e('Add Cloud Connection', 'ld-wp-backup'); ?></h2>
+                    <button class="modal-close">&times;</button>
+                </div>
+                <div class="modal-body">
+                    <form id="cloud-connection-form">
+                        <input type="hidden" id="connection-id" name="connection_id" value="">
+                        <input type="hidden" id="connection-provider" name="provider" value="">
+                        
+                        <div class="form-field">
+                            <label for="connection-name">
+                                <?php _e('Connection Name', 'ld-wp-backup'); ?>
+                                <span class="required">*</span>
+                            </label>
+                            <input type="text" id="connection-name" name="connection_name" required placeholder="<?php _e('e.g., My Google Drive', 'ld-wp-backup'); ?>">
+                            <p class="description"><?php _e('Give this connection a memorable name', 'ld-wp-backup'); ?></p>
+                        </div>
+                        
+                        <div id="provider-config-fields">
+                            <!-- Provider-specific fields will be loaded here via JavaScript -->
+                        </div>
+                    </form>
+                </div>
+                <div class="modal-footer">
+                    <button class="button button-secondary modal-cancel"><?php _e('Cancel', 'ld-wp-backup'); ?></button>
+                    <button type="button" class="button button-secondary" id="test-connection-modal-btn" disabled>
+                        <?php _e('Test Connection', 'ld-wp-backup'); ?>
+                    </button>
+                    <button type="button" class="button button-primary" id="save-connection-btn" disabled>
+                        <?php _e('Save Connection', 'ld-wp-backup'); ?>
+                    </button>
                 </div>
             </div>
         </div>
@@ -757,5 +886,61 @@ class AdminPage {
         ];
         
         return $labels[$status] ?? $status;
+    }
+    
+    /**
+     * Format backup date with proper timezone handling
+     */
+    private function format_backup_date($date_string) {
+        if (empty($date_string)) {
+            return '';
+        }
+        
+        // Convert the stored local time string to timestamp, treating it as WordPress local time
+        // Since the date was stored with current_time('mysql', false), it's already in local time
+        
+        // Parse as if it's in WordPress timezone
+        $timestamp = strtotime($date_string);
+        
+        if ($timestamp === false) {
+            return $date_string;
+        }
+        
+        // The issue is that strtotime interprets the date as server time, but we want WordPress time
+        // So we need to adjust for the difference between server timezone and WordPress timezone
+        $server_offset = date('Z'); // Server timezone offset in seconds
+        $wp_offset = get_option('gmt_offset') * 3600; // WordPress offset in seconds
+        $adjustment = $wp_offset - $server_offset;
+        
+        // Apply the adjustment
+        $adjusted_timestamp = $timestamp + $adjustment;
+        
+        // Format using WordPress date/time format
+        $date_format = get_option('date_format', 'F j, Y');
+        $time_format = get_option('time_format', 'g:i a');
+        
+        return date($date_format . ' ' . $time_format, $adjusted_timestamp);
+    }
+    
+    /**
+     * Get simplified display name for cloud provider
+     */
+    private function get_provider_display_name($provider) {
+        $provider_names = [
+            'amazons3' => 'S3',
+            'amazon_s3' => 'S3',
+            's3' => 'S3',
+            'googledrive' => 'Google Drive',
+            'google_drive' => 'Google Drive',
+            'dropbox' => 'Dropbox',
+            'backblaze' => 'Backblaze',
+            'backblaze_b2' => 'Backblaze',
+            'onedrive' => 'OneDrive',
+            'ftp' => 'FTP',
+            'sftp' => 'SFTP'
+        ];
+        
+        $provider_key = strtolower($provider);
+        return isset($provider_names[$provider_key]) ? $provider_names[$provider_key] : ucfirst($provider);
     }
 }

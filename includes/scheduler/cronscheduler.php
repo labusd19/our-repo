@@ -98,7 +98,7 @@ class CronScheduler {
     
     private function cleanup_old_backups() {
         $retention_days = get_option('ld_wp_backup_backup_retention_days', 30);
-        $cutoff_date = date('Y-m-d H:i:s', strtotime("-{$retention_days} days"));
+        $cutoff_date = wp_date('Y-m-d H:i:s', strtotime("-{$retention_days} days"));
         
         global $wpdb;
         $table_name = $wpdb->prefix . 'ld_wp_backups';
@@ -180,17 +180,17 @@ class CronScheduler {
         $this->logger->info('Backup scheduled', [
             'frequency' => $frequency,
             'time' => $time,
-            'next_run' => date('Y-m-d H:i:s', $next_run)
+            'next_run' => wp_date('Y-m-d H:i:s', $next_run)
         ]);
     }
     
     private function calculate_next_run_time($frequency, $hour, $minute) {
         $now = current_time('timestamp');
-        $today = date('Y-m-d', $now);
+        $today = wp_date('Y-m-d', $now);
         
         switch ($frequency) {
             case 'hourly':
-                $next_run = strtotime(date('Y-m-d H:00:00', $now) . ' +1 hour');
+                $next_run = strtotime(wp_date('Y-m-d H:00:00', $now) . ' +1 hour');
                 break;
                 
             case 'daily':
@@ -285,7 +285,7 @@ class CronScheduler {
         if ($timestamp) {
             return [
                 'timestamp' => $timestamp,
-                'formatted' => date('Y-m-d H:i:s', $timestamp),
+                'formatted' => wp_date('Y-m-d H:i:s', $timestamp),
                 'human_readable' => human_time_diff($timestamp, current_time('timestamp'))
             ];
         }

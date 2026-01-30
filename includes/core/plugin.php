@@ -79,6 +79,16 @@ class Plugin {
         add_action('wp_ajax_ld_wp_backup_test_restore', [$this, 'ajax_test_restore']);
         add_action('wp_ajax_ld_wp_backup_simple_test', [$this, 'ajax_simple_test']);
         
+        // Cloud connection management
+        add_action('wp_ajax_ld_wp_backup_create_connection', [$this, 'ajax_create_connection']);
+        add_action('wp_ajax_ld_wp_backup_update_connection', [$this, 'ajax_update_connection']);
+        add_action('wp_ajax_ld_wp_backup_delete_connection', [$this, 'ajax_delete_connection']);
+        add_action('wp_ajax_ld_wp_backup_toggle_connection', [$this, 'ajax_toggle_connection']);
+        add_action('wp_ajax_ld_wp_backup_test_cloud_connection', [$this, 'ajax_test_cloud_connection']);
+        add_action('wp_ajax_ld_wp_backup_get_provider_fields', [$this, 'ajax_get_provider_fields']);
+        add_action('wp_ajax_ld_wp_backup_get_connection', [$this, 'ajax_get_connection']);
+        add_action('wp_ajax_ld_wp_backup_clear_legacy_config', [$this, 'ajax_clear_legacy_config']);
+        
         // Debug: Log AJAX handler registration
         error_log("LD WP Backup: AJAX handlers registered successfully");
     }
@@ -164,6 +174,8 @@ class Plugin {
     }
     
     public function ajax_start_backup() {
+        error_log("LD WP Backup: ===== NEW VERSION OF AJAX START BACKUP METHOD CALLED =====");
+        error_log("LD WP Backup: ===== AJAX START BACKUP CALLED =====");
         error_log("LD WP Backup: ajax_start_backup called");
         error_log("LD WP Backup: POST data: " . print_r($_POST, true));
         
@@ -182,7 +194,39 @@ class Plugin {
         }
         
         try {
-            $backup_id = $this->get_backup_manager()->start_backup();
+            // Get selected destinations from request
+            $destinations = isset($_POST['destinations']) ? $_POST['destinations'] : [];
+            error_log("LD WP Backup: Raw POST destinations: " . print_r($_POST['destinations'] ?? 'NOT SET', true));
+            error_log("LD WP Backup: Selected destinations: " . print_r($destinations, true));
+            
+            // Prepare backup options
+            $options = [];
+            
+            // Check if local storage is selected
+            $local_storage = in_array('local', $destinations);
+            error_log("LD WP Backup: Local storage selected: " . ($local_storage ? 'YES' : 'NO'));
+            
+            // Get cloud connection IDs (exclude 'local')
+            $cloud_connection_ids = array_filter($destinations, function($dest) {
+                return $dest !== 'local';
+            });
+            error_log("LD WP Backup: Cloud connection IDs: " . print_r($cloud_connection_ids, true));
+            
+            // Enable cloud upload if cloud connections are selected
+            if (!empty($cloud_connection_ids)) {
+                $options['cloud_upload'] = true;
+                $options['cloud_connection_ids'] = $cloud_connection_ids;
+                error_log("LD WP Backup: Using multiple destination system with IDs: " . implode(', ', $cloud_connection_ids));
+            } else {
+                error_log("LD WP Backup: No cloud connection IDs selected - explicitly disabling cloud upload");
+                // Explicitly disable cloud upload if no specific connections are selected
+                // This prevents fallback to potentially misconfigured legacy providers
+                $options['cloud_upload'] = false;
+            }
+            
+            error_log("LD WP Backup: Final backup options: " . print_r($options, true));
+            
+            $backup_id = $this->get_backup_manager()->start_backup($options);
             
             wp_send_json_success([
                 'backup_id' => $backup_id,
@@ -638,6 +682,247 @@ class Plugin {
             return 'activate_plugins';
         } else {
             return 'edit_posts';
+        }
+    }
+    
+    // Cloud Connection Management AJAX Handlers
+    
+    public function ajax_create_connection() {
+        check_ajax_referer('ld_wp_backup_nonce', 'nonce');
+        
+        $required_capability = $this->get_required_capability();
+        if (!current_user_can($required_capability)) {
+            wp_send_json_error(['message' => __('You do not have sufficient permissions.', 'ld-wp-backup')]);
+        }
+        
+        try {
+            $name = sanitize_text_field($_POST['name']);
+            $provider = sanitize_text_field($_POST['provider']);
+            $config = $_POST['config'] ?? [];
+            
+            // Sanitize config values
+            array_walk_recursive($config, function(&$value) {
+                $value = sanitize_text_field($value);
+            });
+            
+            $connection_manager = new \LdWpBackup\Storage\CloudConnectionManager();
+            $connection_id = $connection_manager->create_connection($name, $provider, $config);
+            
+            wp_send_json_success([
+                'connection_id' => $connection_id,
+                'message' => __('Connection created successfully', 'ld-wp-backup')
+            ]);
+        } catch (Exception $e) {
+            wp_send_json_error(['message' => $e->getMessage()]);
+        }
+    }
+    
+    public function ajax_update_connection() {
+        check_ajax_referer('ld_wp_backup_nonce', 'nonce');
+        
+        $required_capability = $this->get_required_capability();
+        if (!current_user_can($required_capability)) {
+            wp_send_json_error(['message' => __('You do not have sufficient permissions.', 'ld-wp-backup')]);
+        }
+        
+        try {
+            $connection_id = sanitize_text_field($_POST['connection_id']);
+            $name = sanitize_text_field($_POST['name']);
+            $provider = sanitize_text_field($_POST['provider']);
+            $config = $_POST['config'] ?? [];
+            
+            // Sanitize config values
+            array_walk_recursive($config, function(&$value) {
+                $value = sanitize_text_field($value);
+            });
+            
+            $connection_manager = new \LdWpBackup\Storage\CloudConnectionManager();
+            $connection_manager->update_connection($connection_id, $name, $provider, $config);
+            
+            wp_send_json_success([
+                'message' => __('Connection updated successfully', 'ld-wp-backup')
+            ]);
+        } catch (Exception $e) {
+            wp_send_json_error(['message' => $e->getMessage()]);
+        }
+    }
+    
+    public function ajax_delete_connection() {
+        check_ajax_referer('ld_wp_backup_nonce', 'nonce');
+        
+        $required_capability = $this->get_required_capability();
+        if (!current_user_can($required_capability)) {
+            wp_send_json_error(['message' => __('You do not have sufficient permissions.', 'ld-wp-backup')]);
+        }
+        
+        try {
+            $connection_id = sanitize_text_field($_POST['connection_id']);
+            
+            $connection_manager = new \LdWpBackup\Storage\CloudConnectionManager();
+            $connection_manager->delete_connection($connection_id);
+            
+            wp_send_json_success([
+                'message' => __('Connection deleted successfully', 'ld-wp-backup')
+            ]);
+        } catch (Exception $e) {
+            wp_send_json_error(['message' => $e->getMessage()]);
+        }
+    }
+    
+    public function ajax_toggle_connection() {
+        check_ajax_referer('ld_wp_backup_nonce', 'nonce');
+        
+        $required_capability = $this->get_required_capability();
+        if (!current_user_can($required_capability)) {
+            wp_send_json_error(['message' => __('You do not have sufficient permissions.', 'ld-wp-backup')]);
+        }
+        
+        try {
+            $connection_id = sanitize_text_field($_POST['connection_id']);
+            $enabled = isset($_POST['enabled']) && $_POST['enabled'] === '1';
+            
+            error_log("LD WP Backup: === Toggle Connection Request ===");
+            error_log("LD WP Backup: Raw POST data: " . print_r($_POST, true));
+            error_log("LD WP Backup: Connection ID: $connection_id");
+            error_log("LD WP Backup: Enabled parameter: " . $_POST['enabled']);
+            error_log("LD WP Backup: Parsed enabled: " . ($enabled ? 'true' : 'false'));
+            
+            if (empty($connection_id)) {
+                error_log("LD WP Backup: Error - Empty connection ID");
+                wp_send_json_error(['message' => __('Connection ID is required', 'ld-wp-backup')]);
+            }
+            
+            $connection_manager = new \LdWpBackup\Storage\CloudConnectionManager();
+            
+            // Check if connection exists and get current state
+            $connection = $connection_manager->get_connection($connection_id);
+            if (!$connection) {
+                error_log("LD WP Backup: Error - Connection not found: $connection_id");
+                wp_send_json_error(['message' => __('Connection not found', 'ld-wp-backup')]);
+            }
+            
+            $current_state = $connection['enabled'];
+            error_log("LD WP Backup: Current connection state in DB: " . ($current_state ? 'enabled' : 'disabled'));
+            error_log("LD WP Backup: Requested new state: " . ($enabled ? 'enabled' : 'disabled'));
+            
+            $result = $connection_manager->toggle_connection($connection_id, $enabled);
+            
+            if ($result) {
+                // Verify the change was actually made
+                $updated_connection = $connection_manager->get_connection($connection_id);
+                $final_state = $updated_connection['enabled'];
+                
+                error_log("LD WP Backup: Final connection state in DB: " . ($final_state ? 'enabled' : 'disabled'));
+                error_log("LD WP Backup: Toggle operation successful");
+                
+                wp_send_json_success([
+                    'enabled' => $final_state ? true : false,
+                    'connection_id' => $connection_id,
+                    'previous_state' => $current_state ? true : false,
+                    'requested_state' => $enabled,
+                    'message' => $final_state ? __('Connection enabled successfully', 'ld-wp-backup') : __('Connection disabled successfully', 'ld-wp-backup')
+                ]);
+            } else {
+                error_log("LD WP Backup: Connection toggle failed - ID: $connection_id");
+                wp_send_json_error(['message' => __('Failed to update connection status', 'ld-wp-backup')]);
+            }
+        } catch (Exception $e) {
+            error_log("LD WP Backup: Toggle connection error - " . $e->getMessage());
+            wp_send_json_error(['message' => $e->getMessage()]);
+        }
+    }
+    
+    public function ajax_test_cloud_connection() {
+        check_ajax_referer('ld_wp_backup_nonce', 'nonce');
+        
+        $required_capability = $this->get_required_capability();
+        if (!current_user_can($required_capability)) {
+            wp_send_json_error(['message' => __('You do not have sufficient permissions.', 'ld-wp-backup')]);
+        }
+        
+        try {
+            $connection_id = sanitize_text_field($_POST['connection_id']);
+            
+            $connection_manager = new \LdWpBackup\Storage\CloudConnectionManager();
+            $result = $connection_manager->test_connection($connection_id);
+            
+            if ($result['success']) {
+                wp_send_json_success($result);
+            } else {
+                wp_send_json_error($result);
+            }
+        } catch (Exception $e) {
+            wp_send_json_error(['message' => $e->getMessage()]);
+        }
+    }
+    
+    public function ajax_get_provider_fields() {
+        check_ajax_referer('ld_wp_backup_nonce', 'nonce');
+        
+        $required_capability = $this->get_required_capability();
+        if (!current_user_can($required_capability)) {
+            wp_send_json_error(['message' => __('You do not have sufficient permissions.', 'ld-wp-backup')]);
+        }
+        
+        try {
+            $provider = sanitize_text_field($_POST['provider']);
+            
+            $storage_factory = new \LdWpBackup\Storage\StorageFactory();
+            $provider_info = $storage_factory->get_provider_info($provider);
+            
+            if ($provider_info) {
+                wp_send_json_success(['fields' => $provider_info['fields']]);
+            } else {
+                wp_send_json_error(['message' => __('Provider not found', 'ld-wp-backup')]);
+            }
+        } catch (Exception $e) {
+            wp_send_json_error(['message' => $e->getMessage()]);
+        }
+    }
+    
+    public function ajax_get_connection() {
+        check_ajax_referer('ld_wp_backup_nonce', 'nonce');
+        
+        $required_capability = $this->get_required_capability();
+        if (!current_user_can($required_capability)) {
+            wp_send_json_error(['message' => __('You do not have sufficient permissions.', 'ld-wp-backup')]);
+        }
+        
+        try {
+            $connection_id = sanitize_text_field($_POST['connection_id']);
+            
+            $connection_manager = new \LdWpBackup\Storage\CloudConnectionManager();
+            $connection = $connection_manager->get_connection($connection_id);
+            
+            if ($connection) {
+                wp_send_json_success($connection);
+            } else {
+                wp_send_json_error(['message' => __('Connection not found', 'ld-wp-backup')]);
+            }
+        } catch (Exception $e) {
+            wp_send_json_error(['message' => $e->getMessage()]);
+        }
+    }
+    
+    public function ajax_clear_legacy_config() {
+        check_ajax_referer('ld_wp_backup_nonce', 'nonce');
+        
+        $required_capability = $this->get_required_capability();
+        if (!current_user_can($required_capability)) {
+            wp_send_json_error(['message' => __('You do not have sufficient permissions.', 'ld-wp-backup')]);
+        }
+        
+        try {
+            // Clear legacy cloud storage options
+            delete_option('ld_wp_backup_cloud_storage_provider');
+            delete_option('ld_wp_backup_cloud_storage_config');
+            delete_option('ld_wp_backup_cloud_storage_enabled');
+            
+            wp_send_json_success([
+                'message' => __('Legacy cloud storage configuration cleared successfully', 'ld-wp-backup')
+            ]);
+        } catch (Exception $e) {
+            wp_send_json_error(['message' => $e->getMessage()]);
         }
     }
 }

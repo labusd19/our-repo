@@ -69,7 +69,7 @@ class Logger {
                 'level' => $level,
                 'message' => $message,
                 'context' => json_encode($context),
-                'created_at' => current_time('mysql')
+                'created_at' => current_time('mysql', false) // false = local time
             ],
             ['%s', '%s', '%s', '%s', '%s']
         );
@@ -116,7 +116,7 @@ class Logger {
         }
         
         $where_conditions[] = 'created_at < %s';
-        $where_values[] = date('Y-m-d H:i:s', strtotime("-{$older_than_days} days"));
+        $where_values[] = wp_date('Y-m-d H:i:s', strtotime("-{$older_than_days} days"));
         
         $where_clause = 'WHERE ' . implode(' AND ', $where_conditions);
         

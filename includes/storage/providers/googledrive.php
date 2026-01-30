@@ -58,9 +58,15 @@ class GoogleDrive implements StorageInterface {
             'client_secret' => $this->client->client_secret
         ];
         
+        error_log("LD WP Backup: Google Drive - Refreshing access token");
+        error_log("LD WP Backup: Google Drive - Client ID: " . substr($this->client->client_id, 0, 10) . "...");
+        error_log("LD WP Backup: Google Drive - Has refresh token: " . (empty($this->client->refresh_token) ? 'NO' : 'YES'));
+        
         $response = $this->make_request($url, http_build_query($data), [
             'Content-Type: application/x-www-form-urlencoded'
         ]);
+        
+        error_log("LD WP Backup: Google Drive - Token refresh response: " . json_encode($response));
         
         if (!isset($response['access_token'])) {
             $error_msg = 'Failed to refresh Google Drive access token';
@@ -68,6 +74,14 @@ class GoogleDrive implements StorageInterface {
                 $error_msg .= ': ' . $response['error'];
                 if (isset($response['error_description'])) {
                     $error_msg .= ' - ' . $response['error_description'];
+                }
+                
+                // Provide specific guidance for common errors
+                if ($response['error'] === 'invalid_grant') {
+                    $error_msg .= "\n\nThis usually means:\n";
+                    $error_msg .= "1. The refresh token has expired or been revoked\n";
+                    $error_msg .= "2. The Client ID/Secret don't match the refresh token\n";
+                    $error_msg .= "3. You need to generate a new refresh token from OAuth Playground";
                 }
             }
             throw new \Exception($error_msg);
@@ -77,9 +91,12 @@ class GoogleDrive implements StorageInterface {
         $expires_in = $response['expires_in'] ?? 3600; // Default to 1 hour
         $this->client->token_expires = time() + $expires_in;
         
+        error_log("LD WP Backup: Google Drive - Access token refreshed successfully, expires in {$expires_in} seconds");
+        
         // If a new refresh token is provided, update it (Google sometimes issues new ones)
         if (isset($response['refresh_token'])) {
             $this->client->refresh_token = $response['refresh_token'];
+            error_log("LD WP Backup: Google Drive - New refresh token received");
         }
     }
     

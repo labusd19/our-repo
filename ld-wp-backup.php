@@ -144,7 +144,37 @@ add_action('wp_ajax_ld_wp_backup_start', function() {
         $backup_manager = $plugin->get_backup_manager();
         
         error_log("LD WP Backup: Starting backup...");
-        $backup_id = $backup_manager->start_backup();
+        
+        // Get selected destinations from request
+        $destinations = isset($_POST['destinations']) ? $_POST['destinations'] : [];
+        error_log("LD WP Backup: ===== MAIN PLUGIN FILE - Selected destinations: " . print_r($destinations, true));
+        
+        // Prepare backup options
+        $options = [];
+        
+        // Check if local storage is selected
+        $local_storage = in_array('local', $destinations);
+        error_log("LD WP Backup: ===== MAIN PLUGIN FILE - Local storage selected: " . ($local_storage ? 'YES' : 'NO'));
+        
+        // Get cloud connection IDs (exclude 'local')
+        $cloud_connection_ids = array_filter($destinations, function($dest) {
+            return $dest !== 'local';
+        });
+        error_log("LD WP Backup: ===== MAIN PLUGIN FILE - Cloud connection IDs: " . print_r($cloud_connection_ids, true));
+        
+        // Enable cloud upload if cloud connections are selected
+        if (!empty($cloud_connection_ids)) {
+            $options['cloud_upload'] = true;
+            $options['cloud_connection_ids'] = $cloud_connection_ids;
+            error_log("LD WP Backup: ===== MAIN PLUGIN FILE - Using multiple destination system with IDs: " . implode(', ', $cloud_connection_ids));
+        } else {
+            error_log("LD WP Backup: ===== MAIN PLUGIN FILE - No cloud connection IDs selected - explicitly disabling cloud upload");
+            $options['cloud_upload'] = false;
+        }
+        
+        error_log("LD WP Backup: ===== MAIN PLUGIN FILE - Final backup options: " . print_r($options, true));
+        
+        $backup_id = $backup_manager->start_backup($options);
         
         error_log("LD WP Backup: Backup started with ID: " . $backup_id);
         
@@ -434,7 +464,37 @@ add_action('wp_ajax_nopriv_ld_wp_backup_start', function() {
         $backup_manager = $plugin->get_backup_manager();
         
         error_log("LD WP Backup: Starting backup...");
-        $backup_id = $backup_manager->start_backup();
+        
+        // Get selected destinations from request
+        $destinations = isset($_POST['destinations']) ? $_POST['destinations'] : [];
+        error_log("LD WP Backup: ===== MAIN PLUGIN FILE - Selected destinations: " . print_r($destinations, true));
+        
+        // Prepare backup options
+        $options = [];
+        
+        // Check if local storage is selected
+        $local_storage = in_array('local', $destinations);
+        error_log("LD WP Backup: ===== MAIN PLUGIN FILE - Local storage selected: " . ($local_storage ? 'YES' : 'NO'));
+        
+        // Get cloud connection IDs (exclude 'local')
+        $cloud_connection_ids = array_filter($destinations, function($dest) {
+            return $dest !== 'local';
+        });
+        error_log("LD WP Backup: ===== MAIN PLUGIN FILE - Cloud connection IDs: " . print_r($cloud_connection_ids, true));
+        
+        // Enable cloud upload if cloud connections are selected
+        if (!empty($cloud_connection_ids)) {
+            $options['cloud_upload'] = true;
+            $options['cloud_connection_ids'] = $cloud_connection_ids;
+            error_log("LD WP Backup: ===== MAIN PLUGIN FILE - Using multiple destination system with IDs: " . implode(', ', $cloud_connection_ids));
+        } else {
+            error_log("LD WP Backup: ===== MAIN PLUGIN FILE - No cloud connection IDs selected - explicitly disabling cloud upload");
+            $options['cloud_upload'] = false;
+        }
+        
+        error_log("LD WP Backup: ===== MAIN PLUGIN FILE - Final backup options: " . print_r($options, true));
+        
+        $backup_id = $backup_manager->start_backup($options);
         
         error_log("LD WP Backup: Backup started with ID: " . $backup_id);
         

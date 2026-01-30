@@ -50,6 +50,40 @@ class Activator {
             KEY created_at (created_at)
         ) $charset_collate;";
         
+        // Cloud storage connections table
+        $connections_table = $wpdb->prefix . 'ld_wp_backup_cloud_connections';
+        $connections_sql = "CREATE TABLE $connections_table (
+            id bigint(20) NOT NULL AUTO_INCREMENT,
+            connection_id varchar(255) NOT NULL,
+            name varchar(255) NOT NULL,
+            provider varchar(50) NOT NULL,
+            config longtext NOT NULL,
+            enabled tinyint(1) NOT NULL DEFAULT 1,
+            created_at datetime DEFAULT CURRENT_TIMESTAMP,
+            updated_at datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (id),
+            UNIQUE KEY connection_id (connection_id),
+            KEY provider (provider),
+            KEY enabled (enabled)
+        ) $charset_collate;";
+
+        // Backup cloud destinations table (many-to-many relationship)
+        $destinations_table = $wpdb->prefix . 'ld_wp_backup_cloud_destinations';
+        $destinations_sql = "CREATE TABLE $destinations_table (
+            id bigint(20) NOT NULL AUTO_INCREMENT,
+            backup_id varchar(255) NOT NULL,
+            connection_id varchar(255) NOT NULL,
+            cloud_path text DEFAULT NULL,
+            status varchar(50) NOT NULL DEFAULT 'pending',
+            error_message text DEFAULT NULL,
+            uploaded_at datetime DEFAULT NULL,
+            PRIMARY KEY (id),
+            KEY backup_id (backup_id),
+            KEY connection_id (connection_id),
+            KEY status (status),
+            UNIQUE KEY backup_connection (backup_id, connection_id)
+        ) $charset_collate;";
+
         // Backup logs table
         $logs_table = $wpdb->prefix . 'ld_wp_backup_logs';
         $logs_sql = "CREATE TABLE $logs_table (
@@ -67,6 +101,8 @@ class Activator {
         
         require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
         dbDelta($sql);
+        dbDelta($connections_sql);
+        dbDelta($destinations_sql);
         dbDelta($logs_sql);
     }
     
