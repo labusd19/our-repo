@@ -1281,14 +1281,16 @@ class BackupManager {
             foreach ($create_queries as $query) {
                 if (preg_match('/^\s*CREATE\s+TABLE\s+`?([^`\s]+)`?\s*\(/i', $query, $matches)) {
                     $table_name = $matches[1];
-                    // Don't drop WordPress core tables or plugin tables
-                    if (!$this->is_wordpress_core_table($table_name) && !$this->is_plugin_table($table_name)) {
-                        $wpdb->query("DROP TABLE IF EXISTS `$table_name`");
-                        error_log("LD WP Backup: Dropped existing table: $table_name");
-                    } else {
-                        // For WordPress core tables and plugin tables, skip creation
-                        error_log("LD WP Backup: Skipping drop of protected table: $table_name");
+                    
+                    // For imports, we need to recreate ALL tables from the backup
+                    // Only preserve plugin tables to avoid losing current backup data
+                    if ($this->is_plugin_table($table_name)) {
+                        error_log("LD WP Backup: Skipping creation of plugin table (already exists): $table_name");
                         continue;
+                    } else {
+                        // Drop and recreate all other tables (including WordPress core tables)
+                        $wpdb->query("DROP TABLE IF EXISTS `$table_name`");
+                        error_log("LD WP Backup: Dropped existing table for recreation: $table_name");
                     }
                 }
                 
