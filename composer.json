@@ -1,0 +1,43 @@
+{
+    "name": "pavlealeksic/ld-wp-backup",
+    "description": "Professional WordPress backup plugin with cloud storage integrations",
+    "type": "wordpress-plugin",
+    "license": "GPL-2.0-or-later",
+    "authors": [
+        {
+            "name": "Pavle Aleksic",
+            "email": "your-email@example.com"
+        }
+    ],
+    "require": {
+        "php": ">=7.4",
+        "aws/aws-sdk-php": "^3.0",
+        "google/apiclient": "^2.0",
+        "guzzlehttp/guzzle": "^7.0"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^9.0",
+        "squizlabs/php_codesniffer": "^3.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "LdWpBackup\\": "includes/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "LdWpBackup\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit",
+        "cs-check": "phpcs --standard=WordPress includes/",
+        "cs-fix": "phpcbf --standard=WordPress includes/"
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "platform": {
+            "php": "7.4"
+        }
+    }
+}

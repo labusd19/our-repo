@@ -1,0 +1,66 @@
+# WordPress
+wp-config.php
+wp-content/uploads/
+wp-content/backups/
+wp-content/cache/
+wp-content/upgrade/
+
+# Plugin specific
+vendor/
+node_modules/
+.DS_Store
+.vscode/
+.idea/
+*.log
+*.tmp
+
+# Composer
+composer.lock
+vendor/
+
+# NPM
+package-lock.json
+node_modules/
+
+# Build files
+build/
+dist/
+
+# Environment
+.env
+.env.local
+.env.staging
+.env.production
+
+# Test files
+/tests/
+phpunit.xml
+coverage/
+
+# Backup files
+*.bak
+*.backup
+*.zip
+*.tar
+*.gz
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.temp
