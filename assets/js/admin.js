@@ -25,8 +25,8 @@
             $(document).off('.ldwpbackup');
             
             // Backup actions
-            $('#ld-wp-backup-start').off('.ldwpbackup').on('click.ldwpbackup', this.showDestinationModal.bind(this));
-            $('#ld-wp-backup-import').off('.ldwpbackup').on('click.ldwpbackup', this.showImportModal.bind(this));
+            // $('#ld-wp-backup-start').off('.ldwpbackup').on('click.ldwpbackup', this.showDestinationModal.bind(this));
+            // $('#ld-wp-backup-import').off('.ldwpbackup').on('click.ldwpbackup', this.showImportModal.bind(this));
             
             // Backup table actions
             $(document).on('click.ldwpbackup', '.backup-action-restore', this.restoreBackup.bind(this));
