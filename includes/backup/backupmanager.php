@@ -6,6 +6,8 @@
 namespace LdWpBackup\Backup;
 
 use LdWpBackup\Storage\StorageFactory;
+use LdWpBackup\Storage\CloudConnectionManager;
+use LdWpBackup\Storage\CloudDestinationManager;
 use LdWpBackup\Utils\Logger;
 use LdWpBackup\Utils\Encryption;
 
@@ -13,6 +15,7 @@ class BackupManager {
     private $logger;
     private $encryption;
     private $storage_factory;
+    private $cloud_destination_manager;
     
     public function __construct() {
         // Initialize components lazily to reduce memory usage
@@ -39,9 +42,126 @@ class BackupManager {
         return $this->storage_factory;
     }
     
+    private function get_cloud_destination_manager() {
+        if (!$this->cloud_destination_manager) {
+            $this->cloud_destination_manager = new CloudDestinationManager();
+        }
+        return $this->cloud_destination_manager;
+    }
+    
+    /**
+     * Ensure all plugin database tables exist
+     * This is critical for import functionality to work properly
+     */
+    private function ensure_plugin_tables_exist() {
+        global $wpdb;
+        
+        error_log("LD WP Backup: Ensuring plugin tables exist before import");
+        
+        $charset_collate = $wpdb->get_charset_collate();
+        
+        // Define all required plugin tables
+        $tables = [
+            // Main backups table
+            'ld_wp_backups' => "CREATE TABLE {$wpdb->prefix}ld_wp_backups (
+                id bigint(20) NOT NULL AUTO_INCREMENT,
+                backup_id varchar(255) NOT NULL,
+                name varchar(255) NOT NULL,
+                type varchar(50) NOT NULL DEFAULT 'full',
+                status varchar(50) NOT NULL DEFAULT 'pending',
+                size bigint(20) DEFAULT 0,
+                file_path text,
+                cloud_provider varchar(50) DEFAULT NULL,
+                cloud_path text DEFAULT NULL,
+                created_at datetime DEFAULT CURRENT_TIMESTAMP,
+                completed_at datetime DEFAULT NULL,
+                error_message text DEFAULT NULL,
+                metadata longtext DEFAULT NULL,
+                PRIMARY KEY (id),
+                UNIQUE KEY backup_id (backup_id),
+                KEY status (status),
+                KEY created_at (created_at)
+            ) $charset_collate;",
+            
+            // Cloud connections table
+            'ld_wp_backup_cloud_connections' => "CREATE TABLE {$wpdb->prefix}ld_wp_backup_cloud_connections (
+                id bigint(20) NOT NULL AUTO_INCREMENT,
+                connection_id varchar(255) NOT NULL,
+                name varchar(255) NOT NULL,
+                provider varchar(50) NOT NULL,
+                config longtext NOT NULL,
+                enabled tinyint(1) NOT NULL DEFAULT 1,
+                created_at datetime DEFAULT CURRENT_TIMESTAMP,
+                updated_at datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                UNIQUE KEY connection_id (connection_id),
+                KEY provider (provider),
+                KEY enabled (enabled)
+            ) $charset_collate;",
+            
+            // Cloud destinations table
+            'ld_wp_backup_cloud_destinations' => "CREATE TABLE {$wpdb->prefix}ld_wp_backup_cloud_destinations (
+                id bigint(20) NOT NULL AUTO_INCREMENT,
+                backup_id varchar(255) NOT NULL,
+                connection_id varchar(255) NOT NULL,
+                cloud_path text DEFAULT NULL,
+                status varchar(50) NOT NULL DEFAULT 'pending',
+                error_message text DEFAULT NULL,
+                uploaded_at datetime DEFAULT NULL,
+                PRIMARY KEY (id),
+                KEY backup_id (backup_id),
+                KEY connection_id (connection_id),
+                KEY status (status),
+                UNIQUE KEY backup_connection (backup_id, connection_id)
+            ) $charset_collate;",
+            
+            // Logs table
+            'ld_wp_backup_logs' => "CREATE TABLE {$wpdb->prefix}ld_wp_backup_logs (
+                id bigint(20) NOT NULL AUTO_INCREMENT,
+                backup_id varchar(255) NOT NULL,
+                level varchar(20) NOT NULL DEFAULT 'info',
+                message text NOT NULL,
+                context longtext DEFAULT NULL,
+                created_at datetime DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                KEY backup_id (backup_id),
+                KEY level (level),
+                KEY created_at (created_at)
+            ) $charset_collate;"
+        ];
+        
+        // Check and create each table if it doesn't exist
+        foreach ($tables as $table_suffix => $create_sql) {
+            $table_name = $wpdb->prefix . $table_suffix;
+            $table_exists = $wpdb->get_var("SHOW TABLES LIKE '$table_name'") === $table_name;
+            
+            if (!$table_exists) {
+                error_log("LD WP Backup: Creating missing table: $table_name");
+                
+                require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
+                dbDelta($create_sql);
+                
+                // Verify table was created
+                $table_exists_after = $wpdb->get_var("SHOW TABLES LIKE '$table_name'") === $table_name;
+                if ($table_exists_after) {
+                    error_log("LD WP Backup: Successfully created table: $table_name");
+                } else {
+                    error_log("LD WP Backup: Failed to create table: $table_name");
+                }
+            } else {
+                error_log("LD WP Backup: Table already exists: $table_name");
+            }
+        }
+        
+        error_log("LD WP Backup: Plugin table verification completed");
+    }
+    
     public function start_backup($options = []) {
         $backup_id = uniqid('backup_', true);
         error_log("LD WP Backup: start_backup called, generating backup_id: " . $backup_id);
+        
+        // Check if cloud_upload was explicitly passed
+        $explicit_cloud_upload = array_key_exists('cloud_upload', $options);
         
         // Default options
         $default_options = [
@@ -53,10 +173,24 @@ class BackupManager {
             'include_plugins' => true,
             'compression' => get_option('ld_wp_backup_backup_compression', 'gzip'),
             'encryption' => get_option('ld_wp_backup_backup_encryption', false),
-            'cloud_upload' => get_option('ld_wp_backup_cloud_storage_enabled', false),
+            'cloud_upload' => false, // Default to false, will be set based on selections
         ];
         
+        // Merge with passed options
         $options = array_merge($default_options, $options);
+        
+        // Legacy fallback: if cloud_upload was not explicitly passed, check legacy setting
+        if (!$explicit_cloud_upload) {
+            $legacy_enabled = get_option('ld_wp_backup_cloud_storage_enabled', false);
+            if ($legacy_enabled) {
+                $options['cloud_upload'] = true;
+                error_log("LD WP Backup: Using legacy cloud_upload setting: enabled");
+            } else {
+                error_log("LD WP Backup: No explicit cloud_upload and no legacy setting - cloud upload disabled");
+            }
+        } else {
+            error_log("LD WP Backup: ===== NEW VERSION - Using explicit cloud_upload setting: " . ($options['cloud_upload'] ? 'enabled' : 'disabled'));
+        }
         
         // Create backup record
         $this->create_backup_record($backup_id, $options);
@@ -95,7 +229,8 @@ class BackupManager {
             // Upload to cloud storage if enabled
             if ($options['cloud_upload']) {
                 $this->update_backup_progress($backup_id, 85, 'Uploading to cloud storage...');
-                $this->upload_to_cloud($backup_id, $archive_path);
+                $connection_ids = isset($options['cloud_connection_ids']) ? $options['cloud_connection_ids'] : null;
+                $this->upload_to_cloud($backup_id, $archive_path, $connection_ids);
             }
             
             // Move backup file to permanent location
@@ -207,7 +342,7 @@ class BackupManager {
         
         // Add database creation info
         $sql_dump .= "-- WordPress Database Backup\n";
-        $sql_dump .= "-- Generated: " . date('Y-m-d H:i:s') . "\n\n";
+        $sql_dump .= "-- Generated: " . wp_date('Y-m-d H:i:s') . "\n\n";
         $sql_dump .= "SET FOREIGN_KEY_CHECKS=0;\n\n";
         
         foreach ($tables as $table) {
@@ -255,7 +390,7 @@ class BackupManager {
         }
         
         $sql_dump = "-- LD WP Backup Database Dump\n";
-        $sql_dump .= "-- Generated on " . date('Y-m-d H:i:s') . "\n\n";
+        $sql_dump .= "-- Generated on " . wp_date('Y-m-d H:i:s') . "\n\n";
         $sql_dump .= "SET SQL_MODE = \"NO_AUTO_VALUE_ON_ZERO\";\n";
         $sql_dump .= "START TRANSACTION;\n";
         $sql_dump .= "SET time_zone = \"+00:00\";\n\n";
@@ -539,7 +674,7 @@ class BackupManager {
             'version' => LD_WP_BACKUP_VERSION,
             'wp_version' => get_bloginfo('version'),
             'site_url' => site_url(),
-            'created_at' => current_time('mysql'),
+            'created_at' => current_time('mysql', false), // false = local time
             'options' => $options,
             'files_count' => $zip->numFiles,
         ];
@@ -547,7 +682,25 @@ class BackupManager {
         $zip->addFromString('manifest.json', json_encode($manifest, JSON_PRETTY_PRINT));
     }
     
-    private function upload_to_cloud($backup_id, $archive_path) {
+    private function upload_to_cloud($backup_id, $archive_path, $connection_ids = null) {
+        // If connection_ids are specified, use the new multiple destination system
+        if (!empty($connection_ids)) {
+            $results = $this->get_cloud_destination_manager()->upload_to_destinations(
+                $backup_id, 
+                $archive_path, 
+                $connection_ids
+            );
+            
+            $this->get_logger()->info("Backup uploaded to multiple cloud destinations", [
+                'backup_id' => $backup_id,
+                'destinations' => count($connection_ids),
+                'results' => $results
+            ]);
+            
+            return $results;
+        }
+        
+        // Fallback to old single provider system for backward compatibility
         $provider = get_option('ld_wp_backup_cloud_storage_provider');
         $config = get_option('ld_wp_backup_cloud_storage_config', []);
         
@@ -570,6 +723,9 @@ class BackupManager {
     public function restore_backup($backup_id) {
         try {
             error_log("LD WP Backup: restore_backup called with ID: " . $backup_id);
+            
+            // Ensure plugin tables exist before restore
+            $this->ensure_plugin_tables_exist();
             
             $backup = $this->get_backup($backup_id);
             
@@ -1210,7 +1366,10 @@ class BackupManager {
         
         // List of this plugin's tables that should be preserved
         $plugin_tables = [
-            'ld_wp_backups'
+            'ld_wp_backups',
+            'ld_wp_backup_cloud_connections',
+            'ld_wp_backup_cloud_destinations',
+            'ld_wp_backup_logs'
         ];
         
         return in_array($base_name, $plugin_tables);
@@ -1397,13 +1556,13 @@ class BackupManager {
             $table_name,
             [
                 'backup_id' => $backup_id,
-                'name' => 'Imported Backup ' . date('Y-m-d H:i:s'),
+                'name' => 'Imported Backup ' . wp_date('Y-m-d H:i:s'),
                 'type' => 'full',
                 'status' => 'completed',
                 'size' => $file_size,
                 'file_path' => $file_path,
-                'created_at' => current_time('mysql'),
-                'completed_at' => current_time('mysql'),
+                'created_at' => current_time('mysql', false), // false = local time
+                'completed_at' => current_time('mysql', false), // false = local time
                 'metadata' => json_encode([
                     'type' => 'imported',
                     'source' => 'file_import',
@@ -1636,7 +1795,17 @@ class BackupManager {
             unlink($backup['file_path']);
         }
         
-        // Delete from cloud (only if cloud storage is enabled and backup has cloud info)
+        // Delete from cloud destinations (new system)
+        try {
+            $this->get_cloud_destination_manager()->delete_from_destinations($backup_id);
+        } catch (\Exception $e) {
+            $this->get_logger()->warning("Failed to delete from some cloud destinations", [
+                'backup_id' => $backup_id,
+                'error' => $e->getMessage()
+            ]);
+        }
+        
+        // Delete from cloud (fallback for old single provider system)
         $cloud_enabled = get_option('ld_wp_backup_cloud_storage_enabled', false);
         if ($cloud_enabled && !empty($backup['cloud_provider']) && !empty($backup['cloud_path'])) {
             $this->delete_from_cloud($backup);
@@ -1748,7 +1917,105 @@ class BackupManager {
             $offset
         );
         
-        return $wpdb->get_results($query, ARRAY_A);
+        $backups = $wpdb->get_results($query, ARRAY_A);
+        
+        // Enhance each backup with destination information
+        foreach ($backups as &$backup) {
+            $backup['destinations'] = $this->get_backup_destinations($backup['backup_id']);
+        }
+        
+        return $backups;
+    }
+    
+    /**
+     * Get all destinations for a specific backup
+     */
+    public function get_backup_destinations($backup_id) {
+        global $wpdb;
+        
+        $destinations = [];
+        
+        // Check if backup exists locally
+        $backup = $this->get_backup($backup_id);
+        if ($backup && !empty($backup['path']) && file_exists($backup['path'])) {
+            $destinations[] = [
+                'type' => 'local',
+                'name' => __('Local Storage', 'ld-wp-backup'),
+                'status' => 'completed',
+                'icon' => 'admin-home'
+            ];
+        }
+        
+        // Get cloud destinations
+        $destinations_table = $wpdb->prefix . 'ld_wp_backup_cloud_destinations';
+        $connections_table = $wpdb->prefix . 'ld_wp_backup_cloud_connections';
+        
+        // Check if tables exist
+        if ($wpdb->get_var("SHOW TABLES LIKE '$destinations_table'") === $destinations_table) {
+            $cloud_destinations = $wpdb->get_results($wpdb->prepare("
+                SELECT d.*, c.name as connection_name, c.provider 
+                FROM $destinations_table d
+                LEFT JOIN $connections_table c ON d.connection_id = c.connection_id
+                WHERE d.backup_id = %s
+            ", $backup_id), ARRAY_A);
+            
+            foreach ($cloud_destinations as $dest) {
+                $destinations[] = [
+                    'type' => 'cloud',
+                    'name' => $this->get_provider_display_name($dest['provider']),
+                    'provider' => $dest['provider'],
+                    'status' => $dest['status'],
+                    'icon' => 'cloud',
+                    'connection_id' => $dest['connection_id']
+                ];
+            }
+        }
+        
+        // Legacy fallback for old backups with cloud_provider field
+        if (empty($destinations) && $backup && !empty($backup['cloud_provider'])) {
+            $destinations[] = [
+                'type' => 'cloud',
+                'name' => $this->get_provider_display_name($backup['cloud_provider']),
+                'provider' => $backup['cloud_provider'],
+                'status' => 'completed',
+                'icon' => 'cloud',
+                'legacy' => true
+            ];
+        }
+        
+        // If we still have no destinations, at least show where we expect the backup to be
+        if (empty($destinations)) {
+            $destinations[] = [
+                'type' => 'local',
+                'name' => __('Local Storage', 'ld-wp-backup'),
+                'status' => $backup && !empty($backup['path']) && file_exists($backup['path']) ? 'completed' : 'missing',
+                'icon' => 'admin-home'
+            ];
+        }
+        
+        return $destinations;
+    }
+    
+    /**
+     * Get simplified display name for cloud provider
+     */
+    private function get_provider_display_name($provider) {
+        $provider_names = [
+            'amazons3' => 'S3',
+            'amazon_s3' => 'S3',
+            's3' => 'S3',
+            'googledrive' => 'Google Drive',
+            'google_drive' => 'Google Drive',
+            'dropbox' => 'Dropbox',
+            'backblaze' => 'Backblaze',
+            'backblaze_b2' => 'Backblaze',
+            'onedrive' => 'OneDrive',
+            'ftp' => 'FTP',
+            'sftp' => 'SFTP'
+        ];
+        
+        $provider_key = strtolower($provider);
+        return isset($provider_names[$provider_key]) ? $provider_names[$provider_key] : ucfirst($provider);
     }
     
     public function get_backup($backup_id) {
@@ -1763,6 +2030,16 @@ class BackupManager {
         return $wpdb->get_row($query, ARRAY_A);
     }
     
+    public function get_backup_with_destinations($backup_id) {
+        $backup = $this->get_backup($backup_id);
+        
+        if ($backup) {
+            $backup['destinations'] = $this->get_cloud_destination_manager()->get_destinations_summary($backup_id);
+        }
+        
+        return $backup;
+    }
+    
     private function create_backup_record($backup_id, $options) {
         global $wpdb;
         
@@ -1771,11 +2048,11 @@ class BackupManager {
             $table_name,
             [
                 'backup_id' => $backup_id,
-                'name' => sprintf('Backup %s', date('Y-m-d H:i:s')),
+                'name' => sprintf('Backup %s', wp_date('Y-m-d H:i:s')),
                 'type' => $options['type'],
                 'status' => 'pending',
                 'metadata' => json_encode($options),
-                'created_at' => current_time('mysql')
+                'created_at' => current_time('mysql', false) // false = local time
             ],
             ['%s', '%s', '%s', '%s', '%s', '%s']
         );
@@ -1836,7 +2113,7 @@ class BackupManager {
                 'status' => 'completed',
                 'file_path' => $archive_path,
                 'size' => filesize($archive_path),
-                'completed_at' => current_time('mysql')
+                'completed_at' => current_time('mysql', false) // false = local time
             ],
             ['backup_id' => $backup_id],
             ['%s', '%s', '%d', '%s'],
@@ -1980,7 +2257,7 @@ class BackupManager {
     private function add_backup_metadata($zip, $backup_id, $options) {
         $metadata = [
             'backup_id' => $backup_id,
-            'created_at' => current_time('mysql'),
+            'created_at' => current_time('mysql', false), // false = local time
             'wordpress_version' => get_bloginfo('version'),
             'site_url' => get_site_url(),
             'site_title' => get_bloginfo('name'),
@@ -2064,12 +2341,15 @@ class BackupManager {
         
         $this->get_logger()->info("Starting import from file", ['backup_id' => $backup_id, 'file_path' => $file_path]);
         
+        // Ensure plugin tables exist before import
+        $this->ensure_plugin_tables_exist();
+        
         // Create backup record for import tracking
         $backup = [
             'backup_id' => $backup_id,
             'file_path' => $file_path,
             'status' => 'imported',
-            'created_at' => current_time('mysql')
+            'created_at' => current_time('mysql', false) // false = local time
         ];
         
         // Backup existing backup records before import
@@ -2099,6 +2379,9 @@ class BackupManager {
         $backup_id = uniqid('import_url_', true);
         
         $this->get_logger()->info("Starting import from URL", ['backup_id' => $backup_id, 'url' => $backup_url]);
+        
+        // Ensure plugin tables exist before import
+        $this->ensure_plugin_tables_exist();
         
         // Download the file
         $temp_dir = $this->create_temp_directory($backup_id);
@@ -2133,7 +2416,7 @@ class BackupManager {
             'backup_id' => $backup_id,
             'file_path' => $local_file,
             'status' => 'imported_from_url',
-            'created_at' => current_time('mysql')
+            'created_at' => current_time('mysql', false) // false = local time
         ];
         
         // Extract and restore
